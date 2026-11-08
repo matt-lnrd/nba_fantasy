@@ -1,6 +1,6 @@
 """Morning job: pull ESPN data, build today's recommendations, write the dashboard.
 
-    python3 -m daily.run              # writes dashboard/index.html
+    python3 -m daily.run              # writes dashboard/index.html (+ meta.html, meta.json)
     python3 -m daily.run --open       # ...and opens it in your browser
 
 Our league is private, so this needs your ESPN login cookies, as env vars or in a .env file at the
@@ -13,10 +13,11 @@ Optional:
 """
 
 import argparse
+import json
 import os
 import sys
 import webbrowser
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import requests
@@ -50,6 +51,25 @@ def games_used_anchor(sched):
     return float(used), period
 
 
+def build_meta(report, pulled_at):
+    """What built this page. GitHub Actions sets the GITHUB_* variables; the workflow sets BUILD_TRIGGER."""
+    repo, run_id = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_RUN_ID", "")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    return {
+        "built_at": datetime.now(espn.ET).isoformat(timespec="seconds"),
+        "trigger": os.environ.get("BUILD_TRIGGER") or ("Manual run" if repo else "Local run"),
+        "repo": repo,
+        "branch": os.environ.get("GITHUB_REF_NAME", "main"),
+        "workflow": "daily.yml",
+        "run_id": run_id,
+        "run_url": f"{server}/{repo}/actions/runs/{run_id}" if run_id else "",
+        "sha": os.environ.get("GITHUB_SHA", "")[:7],
+        "espn_pulled_at": pulled_at,
+        "period": report["period"],
+        "team": report["my_team"].team_name,
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(ROOT / "dashboard" / "index.html"))
@@ -61,6 +81,7 @@ def main(argv=None):
     if not s2 or not swid:
         sys.exit("Missing ESPN_S2 / SWID login cookies. Copy .env.example to .env and fill them in.")
 
+    pulled_at = datetime.now(espn.ET).isoformat(timespec="seconds")
     sched = espn.fetch_schedule()
     period = espn.fetch_current_period()
     players = espn.parse_players(espn.fetch_players_raw(), espn.fetch_pro_teams())
@@ -81,9 +102,12 @@ def main(argv=None):
     cap = espn.parse_games_cap(league) or L.GAMES_PER_SLOT * len(L.STARTING_SLOTS)
 
     report = recommend.build_report(players, rosters, teams, sched, period, cap, games_used_anchor(sched))
+    meta = build_meta(report, pulled_at)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(dashboard.render(report))
+    out.write_text(dashboard.render(report, meta))
+    (out.parent / "meta.html").write_text(dashboard.render_meta(meta))
+    (out.parent / "meta.json").write_text(json.dumps(meta, indent=2))
 
     c = report["cap"]
     print(f"Period {period}: {int((report['lineup'].call == 'START').sum()) if len(report['lineup']) else 0} starts today, "

@@ -317,6 +317,9 @@ def free_agent_board(me, fa, n_value=25, n_hot=12):
 
     moves = pd.DataFrame(moves)
     if len(moves):
+        # If he can go straight to IR, that beats dropping someone for him
+        stashed = set(moves[moves.move == "Add + stash on IR"]["add"])
+        moves = moves[~((moves.move == "Add / drop") & moves["add"].isin(stashed))]
         moves = moves.sort_values("gain", ascending=False).reset_index(drop=True)
     return moves, board
 

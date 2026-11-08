@@ -1,9 +1,18 @@
 name: Daily moves
+# Labels each run in the Actions tab and on the dashboard's Run info page
+run-name: ${{ github.event_name == 'schedule' && 'Scheduled' || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
 
 on:
   schedule:
     - cron: "30 12 * * *"   # 7:30am ET in winter, 8:30am during daylight time (GitHub may start it a bit late)
-  workflow_dispatch:        # "Run workflow" button for a fresh look before tip-off
+  workflow_dispatch:        # the dashboard's Refresh button, or "Run workflow" in the Actions tab
+    inputs:
+      source:
+        description: What started this run
+        required: false
+        default: manual
+  push:                     # rebuild when the code changes (e.g. after tweaking knobs)
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,7 +22,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false  # queue overlapping runs instead of killing one mid-deploy
 
 jobs:
   dashboard:
@@ -36,6 +45,7 @@ jobs:
           MY_TEAM_ID: ${{ vars.MY_TEAM_ID }}
           GAMES_USED: ${{ vars.GAMES_USED }}
           GAMES_USED_DATE: ${{ vars.GAMES_USED_DATE }}
+          BUILD_TRIGGER: ${{ github.event_name == 'schedule' && 'Scheduled' || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -26,15 +26,35 @@ pip3 install -r requirements.txt
 python3 -m daily.run --open
 ```
 
-### Set up the daily job (one time)
+### Put it on GitHub (one time)
 
-1. Create a **public** GitHub repo and push this folder to it. `.env` is git-ignored, so your cookies stay local.
+1. On github.com, click **New repository**. Name it (e.g. `nba-fantasy`), make it **Public** (free Pages
+   needs that), and don't add a README. Then push this folder:
+   ```sh
+   git init -b main
+   git add .
+   git commit -m "Daily fantasy dashboard"
+   git remote add origin https://github.com/<your-username>/nba-fantasy.git
+   git push -u origin main
+   ```
+   `.env` is git-ignored, so your cookies never leave your Mac.
 2. Repo **Settings → Secrets and variables → Actions**:
-   - Secrets: `ESPN_S2`, `SWID`
+   - Secrets: `ESPN_S2`, `SWID` (same values as your `.env`)
    - Variables (optional): `MY_TEAM_ID`, `GAMES_USED`, `GAMES_USED_DATE`
-3. **Settings → Pages → Source: GitHub Actions.**
+3. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
 4. **Actions → Daily moves → Run workflow** once to test. The dashboard is then at
-   `https://<your-username>.github.io/<repo>/`. Bookmark it on your phone.
+   `https://<your-username>.github.io/nba-fantasy/`. Bookmark it on your phone.
 
-After that it runs every morning around 7:30 ET. If a run fails (usually expired ESPN cookies), GitHub
-emails you; paste fresh cookies into the secrets.
+After that it rebuilds every morning around 7:30 ET, and whenever you push code. If a run fails
+(usually expired ESPN cookies), GitHub emails you; paste fresh cookies into the secrets.
+
+### Refresh button
+
+**↻ Refresh** on the dashboard reruns the job, e.g. right after a trade or waiver move. It takes 1-2
+minutes, then the page reloads with your current roster. The first time on each device, it asks for a
+GitHub token. That token is saved only in that browser:
+[create a fine-grained token](https://github.com/settings/personal-access-tokens/new), choose
+**Only select repositories →** this repo, and under **Permissions → Actions** pick **Read and write**.
+
+**Run info** (top right) shows when the dashboard was built and what triggered it: scheduled run,
+refresh button, or code update. It also lists recent runs with links to their logs.

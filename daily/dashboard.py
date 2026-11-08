@@ -1,5 +1,6 @@
-"""Render the daily report as a single static HTML page (no JS, works on a phone)."""
+"""Render the daily report as static HTML pages: the dashboard and a run-info page."""
 
+import json
 from datetime import datetime
 from html import escape
 
@@ -45,6 +46,16 @@ h3 { font-size:14px; margin:14px 0 6px; } section .callout { margin-bottom:6px; 
 .gain { font-weight:700; color:var(--good); }
 details { margin-top:8px; } summary { cursor:pointer; color:var(--accent); }
 footer { color:var(--muted); font-size:12px; margin:20px 0 40px; }
+a { color:var(--accent); }
+.top { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
+.actions { display:flex; gap:8px; margin-top:10px; }
+.btn { font:inherit; font-weight:600; font-size:14px; padding:7px 14px; border-radius:8px; border:1px solid var(--accent);
+       background:var(--accent); color:var(--card); cursor:pointer; text-decoration:none; }
+.btn.ghost { background:transparent; color:var(--accent); } .btn:disabled { opacity:.5; cursor:wait; }
+#token-input { font:inherit; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:var(--bg);
+               color:var(--ink); width:min(420px, 100%); margin:6px 8px 6px 0; }
+#refresh-status { margin-top:12px; }
+table.kv th { width:180px; text-transform:none; letter-spacing:0; font-size:13px; }
 """
 
 
@@ -225,7 +236,114 @@ def _roster_section(r):
                       ("Counted", True)], rows) + "</section>")
 
 
-def render(report):
+# ---------------------------------------------------------------- refresh button + run info
+#
+# GitHub Pages only serves files, so "refresh" asks GitHub Actions to rerun the workflow
+# (workflow_dispatch) with a token stored in this browser only, waits for the run, then waits for
+# meta.json to show the new run id before reloading.
+
+COMMON_JS = r"""
+const TOKEN_KEY = "gh_refresh_token";
+const token = () => localStorage.getItem(TOKEN_KEY);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const et = iso => new Date(iso).toLocaleString("en-US", {timeZone: "America/New_York", weekday: "short",
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}) + " ET";
+function gh(path, opts = {}) {
+  const headers = {"Accept": "application/vnd.github+json"};
+  if (token()) headers["Authorization"] = "Bearer " + token();
+  return fetch(`https://api.github.com/repos/${CFG.repo}${path}`, {...opts, headers});
+}
+"""
+
+REFRESH_JS = r"""
+const say = html => { const el = document.getElementById("refresh-status"); el.hidden = !html; el.innerHTML = html; };
+function saveToken() {
+  const v = document.getElementById("token-input").value.trim();
+  if (!v) return;
+  localStorage.setItem(TOKEN_KEY, v);
+  document.getElementById("token-box").hidden = true;
+  refresh();
+}
+async function refresh() {
+  if (!CFG.repo) { say("Refresh works on the GitHub site. Locally, run <code>python3 -m daily.run</code>."); return; }
+  if (!token()) { document.getElementById("token-box").hidden = false; return; }
+  const btn = document.getElementById("refresh-btn");
+  btn.disabled = true;
+  const started = Date.now();
+  say("Starting a refresh…");
+  const r = await gh(`/actions/workflows/${CFG.workflow}/dispatches`,
+                     {method: "POST", body: JSON.stringify({ref: CFG.branch, inputs: {source: "dashboard"}})});
+  if ([401, 403, 404].includes(r.status)) {
+    localStorage.removeItem(TOKEN_KEY);
+    document.getElementById("token-box").hidden = false;
+    say("GitHub rejected the token. Paste a new one.");
+    btn.disabled = false;
+    return;
+  }
+  if (!r.ok) { say(`Couldn't start the refresh (GitHub said ${r.status}).`); btn.disabled = false; return; }
+
+  let run = null;
+  while (Date.now() - started < 15 * 60 * 1000) {
+    await sleep(5000);
+    const secs = Math.round((Date.now() - started) / 1000);
+    const data = await gh(`/actions/workflows/${CFG.workflow}/runs?event=workflow_dispatch&per_page=5`)
+      .then(x => x.json()).catch(() => ({}));
+    run = (data.workflow_runs || []).find(x => Date.parse(x.created_at) >= started - 30000);
+    if (!run || run.status !== "completed") { say(`Pulling fresh ESPN data… ${secs}s (usually 1-2 minutes)`); continue; }
+    if (run.conclusion !== "success") {
+      say(`Refresh failed (${run.conclusion}). <a href="${run.html_url}" target="_blank">See what went wrong</a>`);
+      btn.disabled = false;
+      return;
+    }
+    break;
+  }
+  // The run is done; wait until GitHub Pages serves the page it built
+  for (let i = 0; i < 36; i++) {
+    const m = await fetch(`meta.json?t=${Date.now()}`, {cache: "no-store"}).then(x => x.ok ? x.json() : null).catch(() => null);
+    if (run && m && String(m.run_id) === String(run.id)) break;
+    say("Publishing the new dashboard…");
+    await sleep(5000);
+  }
+  location.replace(location.pathname + "?r=" + Date.now());
+}
+"""
+
+HISTORY_JS = r"""
+async function loadHistory() {
+  const box = document.getElementById("history");
+  if (!CFG.repo) { box.innerHTML = '<p class="sub">Run history appears once this runs on GitHub.</p>'; return; }
+  const data = await gh(`/actions/workflows/${CFG.workflow}/runs?per_page=30`).then(x => x.json()).catch(() => null);
+  const runs = (data && data.workflow_runs) || [];
+  if (!runs.length) {
+    box.innerHTML = '<p class="sub">Couldn\'t load run history from GitHub right now.</p>';
+    document.getElementById("latest").innerHTML = '<p class="sub">Unavailable. Try again in a minute.</p>';
+    return;
+  }
+  const state = x => x.status !== "completed" ? `<span class="pill none">${x.status.replace("_", " ")}</span>`
+    : x.conclusion === "success" ? '<span class="pill start">success</span>'
+    : `<span class="pill sit">${x.conclusion}</span>`;
+  const mins = x => x.status === "completed" ? Math.max(1, Math.round((Date.parse(x.updated_at) - Date.parse(x.run_started_at || x.created_at)) / 60000)) + " min" : "";
+  const last = name => runs.find(x => x.display_title === name);
+  const card = (label, x) => `<div class="stat"><b>${x ? et(x.created_at) : "never"}</b><span>${label}${x ? " · " + state(x) : ""}</span></div>`;
+  document.getElementById("latest").innerHTML =
+    card("last scheduled run", last("Scheduled")) + card("last refresh-button run", last("Refresh button"));
+  box.innerHTML = `<div class="scroll"><table><thead><tr><th>Started</th><th>Trigger</th><th>Result</th><th class="n">Took</th><th></th></tr></thead><tbody>` +
+    runs.map(x => `<tr><td>${et(x.created_at)}</td><td>${x.display_title}</td><td>${state(x)}</td><td class="n">${mins(x)}</td>` +
+                  `<td><a href="${x.html_url}" target="_blank">log</a></td></tr>`).join("") + "</tbody></table></div>";
+}
+loadHistory();
+"""
+
+
+def _cfg(meta):
+    return json.dumps({"repo": meta["repo"], "branch": meta["branch"], "workflow": meta["workflow"]})
+
+
+def _when(iso):
+    return f"{datetime.fromisoformat(iso).astimezone(ET):%a %b %-d, %-I:%M %p} ET"
+
+
+def render(report, meta):
     day = report["date"]
     title = f"{report['my_team'].team_name}: daily moves"
     when = f"{day:%A, %B %-d}" if day else f"scoring period {report['period']}"
@@ -237,8 +355,18 @@ def render(report):
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)}</title><style>{CSS}</style></head>
 <body><main>
-<h1>{escape(title)}</h1>
-<div class="sub">{when} · updated {datetime.now(ET):%-I:%M %p ET}</div>
+<div class="top"><div><h1>{escape(title)}</h1>
+<div class="sub">{when} · updated {datetime.fromisoformat(meta["built_at"]):%-I:%M %p} ET · {escape(meta["trigger"])}</div></div>
+<div class="actions"><button id="refresh-btn" class="btn" onclick="refresh()">↻ Refresh</button>
+<a class="btn ghost" href="meta.html">Run info</a></div></div>
+<div id="refresh-status" class="callout" hidden></div>
+<section id="token-box" hidden><h2>Connect the refresh button (once per device)</h2>
+<p class="sub">The button asks GitHub to rerun the morning job, so this browser needs a GitHub token that can start it.
+<a href="https://github.com/settings/personal-access-tokens/new" target="_blank">Create a fine-grained token</a>.
+Under <b>Repository access</b> pick only <code>{escape(meta["repo"] or "this repo")}</code>, then under
+<b>Permissions → Actions</b> choose <b>Read and write</b>. The token is saved only in this browser.</p>
+<input id="token-input" type="password" placeholder="github_pat_…" autocomplete="off">
+<button class="btn" onclick="saveToken()">Save and refresh</button></section>
 {_lineup_section(report)}
 {_free_agent_section(report)}
 {_cap_section(report)}
@@ -246,5 +374,28 @@ def render(report):
 {_roster_section(report)}
 {warn}
 <footer>Proj = rest-of-season fantasy points per game under your league's scoring: a blend of ESPN's projection,
-this season, the last 15 days and last season. Knobs are at the top of <code>daily/recommend.py</code>.</footer>
-</main></body></html>"""
+this season, the last 15 days and last season. Knobs are at the top of <code>daily/recommend.py</code>.
+<a href="meta.html">Run info</a></footer>
+</main><script>const CFG = {_cfg(meta)};{COMMON_JS}{REFRESH_JS}</script></body></html>"""
+
+
+def render_meta(meta):
+    run = (f'<a href="{escape(meta["run_url"])}" target="_blank">#{escape(str(meta["run_id"]))}</a>'
+           if meta["run_url"] else "–")
+    rows = [["Built", escape(_when(meta["built_at"]))], ["Trigger", escape(meta["trigger"])], ["GitHub run", run],
+            ["ESPN data pulled", escape(_when(meta["espn_pulled_at"]))],
+            ["Scoring period", escape(str(meta["period"]))], ["Team", escape(meta["team"])],
+            ["Code version", escape(meta["sha"] or "local")]]
+    info = "".join(f"<tr><th>{k}</th><td>{v}</td></tr>" for k, v in rows)
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run info</title><style>{CSS}</style></head>
+<body><main>
+<div class="top"><div><h1>Run info</h1><div class="sub">When the dashboard was last rebuilt, and why</div></div>
+<div class="actions"><a class="btn ghost" href="./">← Dashboard</a></div></div>
+<section><h2>Latest runs</h2><div class="cap" id="latest"><div class="stat"><b>…</b><span>loading from GitHub</span></div></div>
+<p class="sub">Scheduled runs start around 7:30 AM ET (GitHub can start them late). Refresh-button runs are the ones you
+start from the dashboard.</p></section>
+<section><h2>This dashboard</h2><div class="scroll"><table class="kv">{info}</table></div></section>
+<section><h2>Recent runs</h2><div id="history"><p class="sub">Loading…</p></div></section>
+</main><script>const CFG = {_cfg(meta)};{COMMON_JS}{HISTORY_JS}</script></body></html>"""
