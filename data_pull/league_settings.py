@@ -22,9 +22,9 @@ SLOT_ELIGIBILITY = {
 
 # Daily lineup: 10 starters (UTIL takes anyone), 3 bench, 1 IR
 STARTING_SLOTS = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL", "UTIL", "UTIL"]
-# Season game limit per starting slot (ESPN "Game Maximums"). The daily job reads the real limits
-# from the league when it can and falls back to this.
-GAMES_PER_SLOT = 82
+# Season game limit per starting slot (ESPN "Games Played Limits": 77 per slot in our league).
+# The daily job reads the real limits from the league when it can and falls back to this.
+GAMES_PER_SLOT = 77
 
 # Points per stat, keyed by our stat column names
 SCORING = {

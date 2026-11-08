@@ -1,0 +1,49 @@
+name: Daily moves
+
+on:
+  schedule:
+    - cron: "30 12 * * *"   # 7:30am ET in winter, 8:30am during daylight time (GitHub may start it a bit late)
+  workflow_dispatch:        # "Run workflow" button for a fresh look before tip-off
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write            # lets the job re-enable itself (see last step)
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  dashboard:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Build dashboard
+        run: python -m daily.run --out site/index.html
+        env:
+          ESPN_S2: ${{ secrets.ESPN_S2 }}
+          SWID: ${{ secrets.SWID }}
+          MY_TEAM_ID: ${{ vars.MY_TEAM_ID }}
+          GAMES_USED: ${{ vars.GAMES_USED }}
+          GAMES_USED_DATE: ${{ vars.GAMES_USED_DATE }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      # GitHub pauses scheduled workflows after 60 days without commits; re-enabling resets the clock
+      - name: Keep schedule alive
+        run: gh workflow enable daily.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

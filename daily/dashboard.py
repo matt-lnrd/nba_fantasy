@@ -6,6 +6,7 @@ from html import escape
 import pandas as pd
 
 from data_pull.espn import ET
+from daily.recommend import MIN_ADD_GAIN
 
 CSS = """
 :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --muted:#667085; --line:#e4e7ec;
@@ -31,6 +32,8 @@ td.why { white-space:normal; color:var(--muted); min-width:180px; }
 .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:700; }
 .start { background:var(--good-bg); color:var(--good); } .sit { background:var(--bad-bg); color:var(--bad); }
 .inj { background:var(--warn-bg); color:var(--warn); }
+.none { background:var(--line); color:var(--muted); } .move { background:var(--accent); color:var(--card); }
+h3 { font-size:14px; margin:14px 0 6px; } section .callout { margin-bottom:6px; }
 .up { color:var(--good); } .down { color:var(--bad); }
 .cap { display:flex; gap:12px; flex-wrap:wrap; margin:6px 0 10px; }
 .stat { flex:1 1 140px; border:1px solid var(--line); border-radius:10px; padding:8px 12px; }
@@ -97,21 +100,80 @@ def _cap_section(r):
 </div>{box}{note}</section>"""
 
 
+PILL = {"START": "start", "SIT": "sit", "OUT": "inj", "NO GAME": "none", "IR": "none"}
+
+
 def _lineup_section(r):
     lu = r["lineup"]
     if lu is None or not len(lu):
-        return '<section><h2>Today\'s lineup</h2><p class="sub">None of your players has a game today.</p></section>'
-    rows = []
-    for _, x in lu.iterrows():
-        pill = f'<span class="pill {"start" if x.call == "START" else "sit"}">{x.call}</span>'
-        rows.append([pill, escape(x.slot), escape(x["name"]) + _status(x.status), escape(f"{x.team} {x.opp}"),
-                     escape(x.tip), _f(x.fppg), _f(x.season_avg), _f(x.l15_avg), escape(x.why)])
-    headers = [("", False), ("Slot", False), ("Player", False), ("Game", False), ("Tip (ET)", False),
+        return '<section><h2>Today\'s lineup</h2><p class="sub">No roster loaded.</p></section>'
+
+    def rows(part):
+        out = []
+        for _, x in part.iterrows():
+            move = f'<span class="pill move">{escape(x.move)}</span>' if x.move else ""
+            game = escape(f"{x.team} {x.opp}") if x.opp else f'<span class="sub">{escape(x.team)} · no game</span>'
+            out.append([escape(x.slot), escape(x["name"]) + _status(x.status), game, escape(x.tip),
+                        f'<span class="pill {PILL[x.call]}">{x.call}</span>', move, _f(x.fppg), _f(x.season_avg),
+                        _f(x.l15_avg), escape(x.why)])
+        return out
+
+    headers = [("Slot", False), ("Player", False), ("Game", False), ("Tip (ET)", False), ("", False), ("ESPN", False),
                ("Proj", True), ("Season", True), ("L15", True), ("Why", "why")]
-    html = _table(headers, rows)
-    starts = int((lu.call == "START").sum())
-    return (f'<section><h2>Today\'s lineup</h2><p class="sub">{starts} of your players to start today. '
-            'Proj = our rest-of-season FPPG. ESPN locks each player at his tip-off.</p>' + html + "</section>")
+    starters, bench = lu[~lu.slot.isin(["BE", "IR"])], lu[lu.slot.isin(["BE", "IR"])]
+    playing = int((starters.call == "START").sum())
+    moves_in, moves_out = lu[lu.move.str.startswith("Move in")], lu[lu.move == "Move to bench"]
+    if len(moves_in) or len(moves_out):
+        todo = "; ".join(filter(None, [
+            ("Move in: " + ", ".join(escape(f"{x['name']} ({x.slot})") for _, x in moves_in.iterrows()))
+            if len(moves_in) else "",
+            ("Move to bench: " + ", ".join(escape(n) for n in moves_out.name)) if len(moves_out) else ""]))
+        todo = f'<div class="callout">Changes to make in ESPN. {todo}</div>'
+    else:
+        todo = '<div class="callout ok">Your ESPN lineup already matches. No changes needed.</div>'
+    return (f'<section><h2>Today\'s lineup</h2><p class="sub">{len(starters)} starters, {playing} of them playing today '
+            f'({playing} starts used). With 13 players and 10 slots, at most 3 can sit. Proj = our rest-of-season '
+            'FPPG. ESPN locks each player at his tip-off.</p>' + todo
+            + "<h3>Starters</h3>" + _table(headers, rows(starters))
+            + "<h3>Bench</h3>" + _table(headers, rows(bench)) + "</section>")
+
+
+def _gain(x):
+    if pd.isna(x):
+        return "–"
+    cls = "gain" if x >= MIN_ADD_GAIN else "down" if x < 0 else "sub"
+    return f'<span class="{cls}">{x:+.0f}</span>'
+
+
+def _free_agent_section(r):
+    w = r["waivers"]
+    if w is None or not len(w):
+        moves = ('<div class="callout ok">No free agent beats your roster by enough to bother '
+                 f'(+{MIN_ADD_GAIN} rest-of-season points). Hold.</div>')
+    else:
+        rows = [[escape(x.move), escape(x["add"]) + _status(x.add_status), escape(x.add_team), _f(x.add_fppg),
+                 _f(x.add_l15), escape(x["drop"]), _f(x.drop_fppg), _gain(x.gain)] for _, x in w.head(8).iterrows()]
+        moves = "<h3>Moves worth making</h3>" + _table(
+            [("Move", False), ("Add", False), ("Team", False), ("Proj", True), ("L15", True),
+             ("Drop", False), ("Proj", True), ("Gain", True)], rows)
+
+    board = r["fa_board"]
+    headers = [("Player", False), ("Team", False), ("Pos", False), ("Today", False), ("Proj", True), ("Season", True),
+               ("L15", True), ("Trend", True), ("Games left", True), ("% own", True), ("Best drop", False),
+               ("Gain", True)]
+
+    def rows(part):
+        return [[escape(x["name"]) + _status(x.injury), escape(x.team), escape(x.eligible), escape(x.today_opp or "–"),
+                 _f(x.fppg), _f(x.cur_fppg), _f(x.l15_fppg), _trend(x.trend), _f(x.ros_games, 0), _f(x.pct_owned, 0),
+                 escape(x["drop"]), _gain(x.gain)] for _, x in part.iterrows()]
+
+    best = board.sort_values("fppg_adj", ascending=False).head(15)
+    hot = board[board.hot_rank.notna()].sort_values("hot_rank").head(10)
+    return ('<section><h2>Free agents</h2><p class="sub">Gain = rest-of-season points from swapping him in for the '
+            'best player to drop, with the games cap applied. Positions and the 4-center max are checked.</p>'
+            + moves + "<h3>Best available</h3>" + _table(headers, rows(best))
+            + '<h3>Hot last 15 days</h3><p class="sub">Role changes show up here first. A big L15 with a small '
+              'gain means we don\'t trust the run yet.</p>' + _table(headers, rows(hot)) + "</section>")
 
 
 def _trade_section(r):
@@ -119,7 +181,7 @@ def _trade_section(r):
     trades = r["trades"]
     if not trades:
         return ('<section><h2>Trade ideas</h2><p class="sub">No trade today both adds value for you and looks fair '
-                'by ESPN\'s season averages.</p></section>')
+                'on paper to the other manager.</p></section>')
 
     def names(ids):
         return " + ".join(escape(P.at[i, "name"]) for i in ids)
@@ -131,8 +193,8 @@ def _trade_section(r):
                  escape(P.at[i, "team"]), escape(P.at[i, "eligible"]), _f(P.at[i, "fppg"]), _f(P.at[i, "cur_fppg"]),
                  _f(P.at[i, "l15_fppg"]), _f(P.at[i, "proj_fppg"]), _f(P.at[i, "ros_games"], 0)] for i in ids]
         extra = []
-        if t["my_add"]:
-            extra.append("then add " + names(t["my_add"]))
+        if t["open_spots"] > 0:
+            extra.append(f"opens {t['open_spots']} roster spot{'s' if t['open_spots'] > 1 else ''}: grab the top waiver add")
         if t["my_drop"]:
             extra.append("then drop " + names(t["my_drop"]))
         their = t["their_model_gain"]
@@ -140,33 +202,14 @@ def _trade_section(r):
                      else f"our model says they lose {abs(their):.0f}")
         cards.append(f"""<div class="trade"><h3>Give {names(t["give_ids"])} → get {names(t["get_ids"])}</h3>
 <div class="meta">with {escape(t["team"])}{(" (" + escape(t["owner"]) + ")") if t["owner"] else ""}{(" · " + "; ".join(extra)) if extra else ""}</div>
-<div><span class="gain">+{t["my_gain"]:.0f} pts for you</span> rest of season · they see {t["their_seen_gain"]:+.0f} by season averages · {their_txt}</div>
+<div><span class="gain">+{t["my_gain"]:.0f} pts for you</span> rest of season · they see {t["their_seen_gain"]:+.0f} on paper · {their_txt}</div>
 <details><summary>Players</summary>{_table([("", False), ("Player", False), ("Team", False), ("Pos", False), ("Ours", True),
                                          ("Season", True), ("L15", True), ("ESPN proj", True), ("Games left", True)], rows)}</details>
 </div>""")
     return ('<section><h2>Trade ideas</h2><p class="sub">Ranked by rest-of-season points over a streamer, '
-            'with the games cap applied. Each one adds value for you and looks even or better for them by season '
-            'averages, the numbers ESPN shows them. Big gaps between "Ours" and "Season" are buy-low and '
+            'with the games cap applied. Each one adds value for you and looks even or better for them "on paper": '
+            'season averages, leaning on ESPN projections while the sample is small. Big gaps between "Ours" and "Season" are buy-low and '
             'sell-high chances.</p>' + "".join(cards) + "</section>")
-
-
-def _waiver_section(r):
-    w = r["waivers"]
-    if w is None or not len(w):
-        body = '<p class="sub">No add/drop beats your roster by enough to bother. Hold.</p>'
-    else:
-        rows = [[escape(x.move), escape(x["add"]) + _status(x.add_status), escape(x.add_team), _f(x.add_fppg),
-                 _f(x.add_l15), escape(x["drop"]), _f(x.drop_fppg), f'<span class="gain">+{x.gain:.0f}</span>']
-                for _, x in w.head(10).iterrows()]
-        body = _table([("Move", False), ("Add", False), ("Team", False), ("Proj", True), ("L15", True),
-                       ("Drop", False), ("Proj", True), ("Gain", True)], rows)
-    fa = r["free_agents"]
-    fa_rows = [[escape(x["name"]) + _status(x.injury), escape(x.team), escape(x.eligible), _f(x.fppg), _f(x.cur_fppg),
-                _f(x.l15_fppg), _trend(x.trend), _f(x.ros_games, 0), _f(x.pct_owned, 0)] for _, x in fa.iterrows()]
-    fa_html = _table([("Player", False), ("Team", False), ("Pos", False), ("Proj", True), ("Season", True),
-                      ("L15", True), ("Trend", True), ("Games left", True), ("% own", True)], fa_rows)
-    return (f'<section><h2>Waiver wire</h2>{body}<details><summary>Best available free agents</summary>{fa_html}'
-            '</details></section>')
 
 
 def _roster_section(r):
@@ -197,9 +240,9 @@ def render(report):
 <h1>{escape(title)}</h1>
 <div class="sub">{when} · updated {datetime.now(ET):%-I:%M %p ET}</div>
 {_lineup_section(report)}
-{_trade_section(report)}
-{_waiver_section(report)}
+{_free_agent_section(report)}
 {_cap_section(report)}
+{_trade_section(report)}
 {_roster_section(report)}
 {warn}
 <footer>Proj = rest-of-season fantasy points per game under your league's scoring: a blend of ESPN's projection,
