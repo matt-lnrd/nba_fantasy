@@ -3,3 +3,4 @@ dashboard/
 site/
 __pycache__/
 .ipynb_checkpoints/
+data_pull/data/lineups/

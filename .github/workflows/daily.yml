@@ -1,10 +1,11 @@
 name: Daily moves
 # Labels each run in the Actions tab and on the dashboard's Run info page
-run-name: ${{ github.event_name == 'schedule' && 'Scheduled' || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
+run-name: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 22 * * *' && 'Pre-game' || 'Morning') || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
 
 on:
   schedule:
-    - cron: "30 12 * * *"   # 7:30am ET in winter, 8:30am during daylight time (GitHub may start it a bit late)
+    - cron: "30 12 * * *"   # morning: 7:30am ET in winter, 8:30am during daylight time (GitHub may start it a bit late)
+    - cron: "30 22 * * *"   # pre-game: 5:30pm ET in winter, after teams post injury reports, before most tip-offs
   workflow_dispatch:        # the dashboard's Refresh button, or "Run workflow" in the Actions tab
     inputs:
       source:
@@ -37,15 +38,21 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -r requirements.txt
+      # Past days' lineups never change: keep them between runs so the season audit only fetches new days
+      - uses: actions/cache@v4
+        with:
+          path: data_pull/data/lineups
+          key: lineups-${{ github.run_id }}
+          restore-keys: lineups-
       - name: Build dashboard
-        run: python -m daily.run --out site/index.html
+        run: python -m daily.run --out site/index.html --mode ${{ github.event.schedule == '30 22 * * *' && 'pregame' || 'auto' }}
         env:
           ESPN_S2: ${{ secrets.ESPN_S2 }}
           SWID: ${{ secrets.SWID }}
           MY_TEAM_ID: ${{ vars.MY_TEAM_ID }}
           GAMES_USED: ${{ vars.GAMES_USED }}
           GAMES_USED_DATE: ${{ vars.GAMES_USED_DATE }}
-          BUILD_TRIGGER: ${{ github.event_name == 'schedule' && 'Scheduled' || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
+          BUILD_TRIGGER: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 22 * * *' && 'Pre-game' || 'Morning') || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

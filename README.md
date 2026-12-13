@@ -1,22 +1,32 @@
 # Ball My Children: fantasy basketball tools
 
 - `analysis/fantasy_analysis.ipynb`: the draft model and live draft helper
-- `daily/`: the morning job. It builds a dashboard with today's start/sit calls, trade ideas and waiver moves.
+- `daily/`: the daily job. It builds a dashboard with today's lineup, the week plan, injuries, pickups, a season
+  audit and trade ideas.
 - `data_pull/`: ESPN API access and league settings
 
 ## Daily dashboard
 
-Every morning a GitHub Action pulls ESPN data (rosters, projections, season / last-15-day / last-season
-stats, injuries, today's NBA schedule), scores everything with our league's settings, and publishes
-`index.html` to GitHub Pages. It costs nothing: Actions and Pages are free for a public repo.
+Twice a day (about 7:30 AM and 5:30 PM ET) a GitHub Action pulls ESPN data, scores everything with our league's
+settings, and publishes `index.html` to GitHub Pages:
+- rosters, projections, and season / last-15-day / last-season stats
+- ESPN's injury report (expected return dates) and each player's latest fantasy news
+- the NBA schedule, and every team's daily lineups so far
 
-**How it decides.** Each team gets a season cap of 77 starts per starting slot (770 total). Once your roster has more
-games left than starts left, only per-game quality matters, so the job:
-- starts today's players above the cap threshold (the FPPG of your marginal game under the cap) in a legal lineup, and sits the rest to save the start
-- values every move as rest-of-season points over a waiver streamer, with the cap applied
-- suggests 1-2 for 1-2 trades that help you and look even or better *on paper* to the other manager (season averages, leaning on ESPN projections early in the season). These are the buy-low/sell-high spots.
+The 5:30 PM run is the pre-game check: it catches injury news posted after the morning. It costs nothing: Actions and
+Pages are free for a public repo.
 
-Tuning knobs are at the top of [daily/recommend.py](daily/recommend.py).
+**How it decides**
+
+| Module | What it does |
+|---|---|
+| [daily/injuries.py](daily/injuries.py) | When each injured player is back (report date, or a default by status). Durability = share of his team's games he plays. Together they give the chance he plays each remaining day. |
+| [daily/news.py](daily/news.py) | Latest Rotowire blurb per player, with flags (Ruled out, Questionable, Minutes limit, Starting…). Today's status news updates today's chance of playing. |
+| [daily/recommend.py](daily/recommend.py) | Rest-of-season points per game (a blend of ESPN's projection, this season, last 15 days and last season). The games cap: ESPN's real starts used plus the projection; you only bench to save starts if it clearly binds. Today's lineup: everyone likely to play starts, best first. Trade ideas. |
+| [daily/planner.py](daily/planner.py) | Simulates the next 7 days of lineups to find idle starting slots, then plans up to 3 pickups. Each is scored on this week's extra starts plus value after the week. |
+| [daily/audit.py](daily/audit.py) | Rebuilds every team's daily lineups from ESPN: points left on the bench, idle slots, injured starters, and a 14-day backtest of the current rules. |
+
+Tuning knobs are at the top of each module.
 
 ### Run it locally
 
@@ -40,12 +50,12 @@ python3 -m daily.run --open
    `.env` is git-ignored, so your cookies never leave your Mac.
 2. Repo **Settings → Secrets and variables → Actions**:
    - Secrets: `ESPN_S2`, `SWID` (same values as your `.env`)
-   - Variables (optional): `MY_TEAM_ID`, `GAMES_USED`, `GAMES_USED_DATE`
+   - Variable (optional): `MY_TEAM_ID`
 3. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
 4. **Actions → Daily moves → Run workflow** once to test. The dashboard is then at
    `https://<your-username>.github.io/nba-fantasy/`. Bookmark it on your phone.
 
-After that it rebuilds every morning around 7:30 ET, and whenever you push code. If a run fails
+After that it rebuilds every day around 7:30 AM and 5:30 PM ET, and whenever you push code. If a run fails
 (usually expired ESPN cookies), GitHub emails you; paste fresh cookies into the secrets.
 
 ### Refresh button

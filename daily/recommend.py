@@ -1,20 +1,24 @@
-"""Daily decisions for our team: rest-of-season player values, today's lineup, waiver moves, trade ideas.
+"""Daily decisions for our team: player values, today's lineup, injuries, the week plan, pickups, trades.
 
-Everything is built around the season games cap (ESPN "Games Played Limits": 77 starts per starting slot in our league).
-Once a roster has more games left than starts left, the cap binds and only the best per-game players
-matter. The bench's extra games are worth nothing. So:
-  - team value = the best `starts_left` games on the roster (ranked by fppg), each counted as points
-    over a waiver streamer
-  - today's threshold = fppg of the last game that still fits under the cap. Starting someone below it
-    uses up a start that a better player could have used later in the season.
+Pipeline (build_report):
+  1. player model: rest-of-season fantasy points per game (fppg) from a blend of sources
+  2. injuries: expected return, durability and an availability matrix (player x remaining day);
+     today's news can override today's status (daily/injuries.py, daily/news.py)
+  3. games cap: ESPN's real starts used + the injury-aware schedule says whether the cap will bind.
+     If it won't, every start is free points: start everyone who plays
+  4. today's lineup, injury calls, the 7-day plan and free agent moves (daily/planner.py), and trades
 """
 
+from collections import Counter
 from itertools import combinations
 
 import numpy as np
 import pandas as pd
 
 from data_pull import league_settings as L
+from daily import injuries, news
+from daily.lineup import assign_lineup, elig, roster_ok
+from daily.planner import WeekSim, plan_moves, team_value, week_grid
 
 # ---- Knobs ----
 # Rest-of-season fppg blend. Each weight ramps up with sample size, then weights are renormalized.
@@ -22,22 +26,18 @@ W_PROJ, W_CUR, W_L15, W_LAST = 0.45, 0.35, 0.10, 0.10
 CUR_FULL_GP, L15_FULL_GP, LAST_FULL_GP = 25, 5, 40
 CELTICS_BONUS_FPPG = 1.5   # same tiebreaker as the draft; only applied to how WE value players
 
-# Share of team games a player suits up for: season-to-date, shrunk toward the prior
-PLAY_RATE_PRIOR, PLAY_RATE_PRIOR_GAMES = 0.9, 5
-INJURY_ROS_FACTOR = {"ACTIVE": 1.0, "DAY_TO_DAY": 0.97, "QUESTIONABLE": 0.97, "OUT": 0.85,
-                     "INJURY_RESERVE": 0.6, "SUSPENSION": 0.9}
-TODAY_PLAY_PROB = {"ACTIVE": 1.0, "PROBABLE": 0.9, "DAY_TO_DAY": 0.7, "QUESTIONABLE": 0.6,
-                   "DOUBTFUL": 0.2, "OUT": 0.0, "INJURY_RESERVE": 0.0, "SUSPENSION": 0.0}
-IR_ELIGIBLE = {"OUT", "INJURY_RESERVE"}
-
 REPLACEMENT_FA_RANK = 5    # streamer level = fppg of the Nth-best free agent who plays regularly
 SEEN_PRIOR_GAMES = 15      # how other managers judge a player: his season average (ESPN's AVG column)
                            # blended with ESPN's projection, which counts as this many games of evidence
-MIN_ADD_GAIN = 15          # rest-of-season points a waiver move must add to be listed
-DROP_TIE_POINTS = 10       # drop the weakest player unless dropping someone else gains this much more
-MIN_TRADE_GAIN = 25        # ... and a trade
+MIN_TRADE_GAIN = 25        # rest-of-season points a trade must add to be listed
 TRADE_SEEN_TOLERANCE = 0   # how much the other team may "lose" by season averages and still accept
 MAX_TRADES, MAX_TRADES_PER_TEAM = 12, 4
+NEWS_FA = 40               # free agents whose news we pull (best by our projection)
+# Bench healthy players to save starts only when the projection clears the cap by this margin. The
+# projection assumes perfect lineups and normal health, so early in the season it runs high, and a
+# start skipped now is a sure point given up for one that may never get used. The margin shrinks
+# with the share of the season left, so it tightens as the projection firms up.
+CAP_MARGIN_START = 0.15
 
 
 # ---------------------------------------------------------------- player model
@@ -47,7 +47,7 @@ def _ramp(gp, full):
 
 
 def add_player_model(players, sched, period):
-    """Add fppg (rest-of-season blend), play_rate, ros_games, today's game and the 'seen' fppg."""
+    """Add fppg (rest-of-season blend), the 'seen' fppg other managers go by, and today's game."""
     df = players.copy()
     parts = [(W_PROJ, "proj_fppg", 1.0), (W_CUR, "cur_fppg", _ramp(df.cur_gp, CUR_FULL_GP)),
              (W_L15, "l15_fppg", _ramp(df.l15_gp, L15_FULL_GP)), (W_LAST, "last_fppg", _ramp(df.last_gp, LAST_FULL_GP))]
@@ -65,57 +65,30 @@ def add_player_model(players, sched, period):
     prior = df.proj_fppg.fillna(df.fppg)
     gp = np.where(df.cur_fppg.notna(), df.cur_gp.fillna(0), 0)
     df["seen_fppg"] = (prior * SEEN_PRIOR_GAMES + df.cur_fppg.fillna(0) * gp) / (SEEN_PRIOR_GAMES + gp)
-
-    played = sched[sched.period < period].groupby("team").size()
-    left = sched[sched.period >= period].groupby("team").size()
-    team_gp = df.team.map(played).fillna(0)
-    df["play_rate"] = np.clip((df.cur_gp.fillna(0) + PLAY_RATE_PRIOR * PLAY_RATE_PRIOR_GAMES)
-                              / (team_gp + PLAY_RATE_PRIOR_GAMES), 0, 1)
-    df["games_left"] = df.team.map(left).fillna(0).astype(int)
-    df["ros_games"] = df.games_left * df.play_rate * df.injury.map(INJURY_ROS_FACTOR).fillna(0.9)
+    df["trend"] = df.l15_fppg - df.cur_fppg
 
     today = sched[sched.period == period].set_index("team")
     df["today_opp"] = df.team.map(lambda t: ("vs " if today.at[t, "home"] else "@") + today.at[t, "opp"]
                                   if t in today.index else "")
     df["today_start"] = df.team.map(today.start) if len(today) else pd.NaT
-    df["today_prob"] = np.where(df.today_opp != "", df.injury.map(TODAY_PLAY_PROB).fillna(0.8), 0.0)
-    df["trend"] = df.l15_fppg - df.cur_fppg
-    return df
+    return df.set_index("espn_id", drop=False)
 
 
 def replacement_level(fa):
-    pool = fa[(fa.play_rate >= 0.6) & (fa.ros_games >= 15) & (fa.team != "FA")].sort_values("fppg", ascending=False)
+    pool = fa[(fa.durability >= 0.6) & (fa.ros_games >= 15) & (fa.team != "FA")].sort_values("fppg", ascending=False)
     return float(pool.fppg.iloc[min(REPLACEMENT_FA_RANK, len(pool)) - 1]) if len(pool) else 0.0
 
 
 # ---------------------------------------------------------------- games cap
 
-def estimate_starts_used(roster, sched, period, since=0):
-    """Expected starts used from scoring period `since` up to today: each day, the roster's expected
-    players with a game (max 10 starters).
-
-    Uses the current roster and each player's play rate, so it's an estimate. Anchor it to the real
-    number from ESPN's "View Game Maximums" page with GAMES_USED / GAMES_USED_DATE.
-    """
-    past = sched[(sched.period >= since) & (sched.period < period)][["period", "team"]]
-    per_day = past.merge(roster[["team", "play_rate"]], on="team").groupby("period").play_rate.sum()
+def projected_starts(active_ids, avail):
+    """Starts we'd use the rest of the way: each day, the roster's expected players with a game (max 10)."""
+    per_day = avail.loc[list(active_ids)].sum(axis=0)
     return float(np.minimum(per_day, len(L.STARTING_SLOTS)).sum())
 
 
-def team_value(fppg, games, starts_left, repl):
-    """Rest-of-season points over a streamer, filling starts_left with the roster's best games."""
-    total, left = 0.0, starts_left
-    for f, g in sorted(zip(fppg, games), reverse=True):
-        if f <= repl or left <= 0:
-            break
-        take = min(g, left)
-        total += (f - repl) * take
-        left -= take
-    return total
-
-
 def counted_starts(roster, starts_left, col="fppg_adj"):
-    """How many of each player's remaining games actually fit under the cap, plus the cap threshold."""
+    """How many of each player's remaining games fit under the cap, plus the cap threshold."""
     counted, left, threshold = {}, starts_left, 0.0
     for idx, row in roster.sort_values(col, ascending=False).iterrows():
         take = min(row.ros_games, max(left, 0))
@@ -123,206 +96,104 @@ def counted_starts(roster, starts_left, col="fppg_adj"):
         if left > 0 and row.ros_games >= left:
             threshold = row[col]   # this player's games run past the cap: he's the marginal starter
         left -= row.ros_games
-    binding = left < 0
-    return pd.Series(counted), (threshold if binding else 0.0), binding
+    return pd.Series(counted), (threshold if left < 0 else 0.0)
 
-
-# ---------------------------------------------------------------- roster rules
-
-def _elig(row):
-    return set(str(row.eligible).split("/")) if isinstance(row.eligible, str) and row.eligible else set()
-
-
-def unfilled_required(elig_sets):
-    """Max bipartite matching of required starter slots -> players; returns # of slots left empty."""
-    match = {}
-
-    def assign(p, seen):
-        for s in L.REQUIRED_SLOTS:
-            if s in seen or not (elig_sets[p] & L.SLOT_ELIGIBILITY[s]):
-                continue
-            seen.add(s)
-            if s not in match or assign(match[s], seen):
-                match[s] = p
-                return True
-        return False
-
-    for p in range(len(elig_sets)):
-        assign(p, set())
-    return len(L.REQUIRED_SLOTS) - len(match)
-
-
-def roster_ok(active_elig, ir_elig=()):
-    """Roster size, center max (counted across the whole roster, to be safe) and positional coverage."""
-    if len(active_elig) > L.ROSTER_SIZE:
-        return False
-    if sum("C" in e for e in list(active_elig) + list(ir_elig)) > L.CENTER_MAX:
-        return False
-    return unfilled_required(list(active_elig)) <= L.ROSTER_SIZE - len(active_elig)
-
-
-def assign_lineup(elig_sets, current=None):
-    """Add players in priority order, keeping each one if a valid slot assignment still exists.
-
-    The players who can be matched to slots form a transversal matroid, so greedy by value gives the
-    best lineup. Each player tries his current slot first (`current`: slot names), so the lineup
-    doesn't get reshuffled for nothing. Returns {player_index: slot}.
-    """
-    match = {}  # slot index -> player index
-
-    def fits(slot, elig):
-        return slot == "UTIL" or bool(elig & L.SLOT_ELIGIBILITY[slot])
-
-    def augment(p, seen):
-        # Try his current slot, then open slots, then bumping someone (augmenting path)
-        mine_first = current[p] if current else None
-        for s in sorted(range(len(L.STARTING_SLOTS)), key=lambda s: (L.STARTING_SLOTS[s] != mine_first, s in match)):
-            slot = L.STARTING_SLOTS[s]
-            if s in seen or not fits(slot, elig_sets[p]):
-                continue
-            seen.add(s)
-            if s not in match or augment(match[s], seen):
-                match[s] = p
-                return True
-        return False
-
-    for p in range(len(elig_sets)):
-        augment(p, set())
-    return {p: L.STARTING_SLOTS[s] for s, p in match.items()}
-
-
-# ---------------------------------------------------------------- decisions
 
 class Team:
-    """A fantasy team's roster plus its cap situation."""
+    """A fantasy team's roster plus its cap situation (ESPN's real starts used)."""
 
-    def __init__(self, info, roster, pool, sched, period, cap, repl, anchor=None):
-        """anchor: (starts used per ESPN, scoring period it was read on) to count forward from."""
+    def __init__(self, info, roster, pool, cap, repl):
         self.info, self.roster, self.pool, self.repl = info, roster, pool, repl
-        used, since = anchor or (0, 0)
-        self.used_est = used + estimate_starts_used(roster, sched, period, since)
-        self.starts_left = max(cap - self.used_est, 0)
+        self.used = float(info.starts_used)
+        self.starts_left = max(cap - self.used, 0)
 
     def value(self, ids, col="fppg_adj"):
         r = self.pool.loc[list(ids)]
         return team_value(r[col].tolist(), r.ros_games.tolist(), self.starts_left, self.repl)
 
 
-def today_lineup(mine, threshold):
-    """Today's full lineup: all 10 starting slots, then the bench.
+# ---------------------------------------------------------------- today
 
-    13 players, 10 starting slots and 3 bench spots means at most 3 players sit each day. Starting
-    slots are handed out in this order:
-      1. players with a game who clear the cap threshold, best first
-      2. players with no game today (they fill a slot without using a start; current starters first,
-         so nobody gets moved for nothing)
-      3. players with a game below the threshold, best first, only if the bench is full
-    The players who can be matched to slots form a matroid, so greedy in this order is optimal.
+def today_lineup(mine, threshold, news_df):
+    """Today's lineup: everyone likely to play (and above the cap threshold, which is 0 unless the cap
+    binds) gets a starting slot, best expected points first, keeping his current slot when he has one.
+
+    ESPN lets starting slots sit empty, so players without a game stay where they are: they only move
+    to the bench if a player with a game needs their slot. The players who can be matched to slots
+    form a matroid, so greedy by expected points gives the best lineup.
     """
     active = mine[mine.slot != "IR"]
     plays = (active.today_opp != "") & (active.today_prob > 0)
-    tier = np.where(plays & (active.fppg_adj >= threshold), 0, np.where(plays, 2, 1))
-    benched_idle = (tier == 1) & active.slot.isin(["BE"]).to_numpy()
-    active = active.assign(tier=tier, plays=plays, benched_idle=benched_idle) \
-                   .sort_values(["tier", "benched_idle", "fppg_adj"], ascending=[True, True, False])
-    slots = assign_lineup([_elig(r) for _, r in active.iterrows()], active.slot.tolist())
-    slot_by_id = {active.index[p]: s for p, s in slots.items()}
+    active = active.assign(plays=plays, expected=active.fppg_adj * active.today_prob)
+    starters = active[plays & (active.fppg_adj >= threshold)].sort_values("expected", ascending=False)
+    slots = assign_lineup([elig(r) for _, r in starters.iterrows()], starters.slot.tolist())
+    slot_by_id = {starters.index[p]: s for p, s in slots.items()}
+
+    # Idle players already in a starting slot keep it if a player with a game didn't need it
+    free = Counter(L.STARTING_SLOTS) - Counter(slot_by_id.values())
+    for idx, r in active[~active.index.isin(starters.index) & ~active.slot.isin(["BE"])].iterrows():
+        if not r.plays and free[r.slot] > 0:
+            slot_by_id[idx] = r.slot
+            free[r.slot] -= 1
 
     rows = []
     for idx, r in active.iterrows():
         slot = slot_by_id.get(idx, "BE")
         has_game = r.today_opp != ""
+        tip = f"{r.today_start:%-I:%M %p}" if has_game else ""
         if not r.plays:
             call = "OUT" if has_game else "NO GAME"
-            why = r.injury.replace("_", " ").lower() if has_game else ""
+            why = (r.status.replace("_", " ").lower() + (f", back {r.back_date:%a %b %-d}" if r.back_date else ", season")
+                   if has_game else "")
         elif slot != "BE":
             call = "START"
-            why = ("bench is full, so he has to start" if r.tier == 2
-                   else f"check status before {r.today_start:%-I:%M %p}" if r.today_prob < 1 else "")
+            why = f"game-time decision: check before {tip}" if r.today_prob < 1 else ""
         else:
             call = "SIT"
-            why = (f"below the {threshold:.1f} cap threshold; save the start" if r.tier == 2
+            why = (f"below the {threshold:.1f} cap threshold; save the start" if r.fppg_adj < threshold
                    else "no open slot he's eligible for")
         was_starting, starts = r.slot not in ("BE", "IR"), slot != "BE"
         move = ("Move to bench" if was_starting and not starts else f"Move in to {slot}" if starts and not was_starting
                 else f"{r.slot} → {slot}" if starts and slot != r.slot else "")
-        rows.append({"slot": slot, "current": r.slot, "move": move, "call": call, "name": r["name"],
-                     "team": r.team, "opp": r.today_opp,
-                     "tip": f"{r.today_start:%-I:%M %p}" if has_game else "", "status": r.injury,
-                     "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg, "why": why})
-    for _, r in mine[mine.slot == "IR"].iterrows():
-        rows.append({"slot": "IR", "current": "IR", "move": "", "call": "IR", "name": r["name"], "team": r.team,
-                     "opp": r.today_opp, "tip": "", "status": r.injury, "fppg": r.fppg,
-                     "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg, "why": ""})
+        rows.append({"espn_id": idx, "slot": slot, "current": r.slot, "move": move, "call": call,
+                     "name": r["name"], "team": r.team, "opp": r.today_opp, "tip": tip, "status": r.status,
+                     "prob": r.today_prob, "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg,
+                     "flags": news_df.at[idx, "flags"] if idx in news_df.index else [], "why": why})
+    for idx, r in mine[mine.slot == "IR"].iterrows():
+        rows.append({"espn_id": idx, "slot": "IR", "current": "IR", "move": "", "call": "IR", "name": r["name"],
+                     "team": r.team, "opp": r.today_opp, "tip": "", "status": r.status, "prob": 0.0,
+                     "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg,
+                     "flags": news_df.at[idx, "flags"] if idx in news_df.index else [], "why": ""})
     out = pd.DataFrame(rows)
     order = {s: i for i, s in enumerate(dict.fromkeys(L.STARTING_SLOTS + ["BE", "IR"]))}
     return out.assign(_o=out.slot.map(order)).sort_values(["_o", "fppg"], ascending=[True, False]) \
               .drop(columns="_o").reset_index(drop=True)
 
 
-def free_agent_board(me, fa, n_value=25, n_hot=12):
-    """Each top free agent's best swap onto our roster: who to drop and the rest-of-season gain.
+def build_alerts(lineup, calls, moves, news_df, mine):
+    """The short to-do list at the top of the dashboard."""
+    alerts = []
+    moves_in = lineup[lineup.move.str.startswith("Move in")]
+    if len(moves_in) or len(lineup[lineup.move == "Move to bench"]):
+        level = "high"
+        text = "; ".join(filter(None, [
+            "Move in: " + ", ".join(f"{x['name']} ({x.slot})" for _, x in moves_in.iterrows()) if len(moves_in) else "",
+            "Move to bench: " + ", ".join(lineup[lineup.move == "Move to bench"].name) if (lineup.move == "Move to bench").any() else ""]))
+        alerts.append({"level": level, "text": f"Lineup: {text}"})
+    for _, c in calls[calls.call.isin(["Activate", "Move to IR", "Drop"])].iterrows() if len(calls) else []:
+        alerts.append({"level": "high", "text": f"{c.call}: {c['name']} ({c.why})"})
+    for _, m in moves.iterrows() if len(moves) else []:
+        drop = f", drop {m['drop']}" if m["drop"] not in ("-", "(open spot)") else ""
+        games = round(m.games_week)
+        alerts.append({"level": "med", "text": f"{m.move}: {m['add']}{drop} (+{m.gain:.0f} pts; "
+                                              f"{games} game{'' if games == 1 else 's'} this week)"})
+    for pid, n in news_df[news_df.is_new].iterrows() if len(news_df) else []:
+        if pid in mine.index and set(n["flags"]) & {"Ruled out", "Questionable", "Long-term", "Minutes limit"}:
+            alerts.append({"level": "med", "text": f"News · {mine.at[pid, 'name']}: {n.headline}"})
+    return alerts
 
-    Covers the best free agents by our projection plus the hottest over the last 15 days (role changes
-    show up there first). Gains can be negative. Moves are the ones worth making.
-    """
-    mine = me.roster
-    active = mine[mine.slot != "IR"]
-    ir = mine[mine.slot == "IR"]
-    ir_elig = [_elig(r) for _, r in ir.iterrows()]
-    base = me.value(mine.index)
 
-    by_value = fa.sort_values("fppg_adj", ascending=False)
-    hot = fa[fa.l15_gp >= 3].sort_values("l15_fppg", ascending=False).head(n_hot)
-    rows = []
-    for f_idx, f in pd.concat([by_value.head(n_value), hot[~hot.index.isin(by_value.head(n_value).index)]]).iterrows():
-        options = []
-        for d_idx, d in active.iterrows():
-            keep = active.drop(index=d_idx)
-            if roster_ok([_elig(r) for _, r in keep.iterrows()] + [_elig(f)], ir_elig):
-                options.append((me.value(list(keep.index) + list(ir.index) + [f_idx]) - base, d))
-        best = None
-        if options:
-            top = max(g for g, _ in options)
-            best = min(((g, d) for g, d in options if g >= top - DROP_TIE_POINTS), key=lambda o: o[1].fppg_adj)
-        rows.append({"espn_id": f_idx, "drop": best[1]["name"] if best else "-",
-                     "drop_fppg": best[1].fppg if best else np.nan, "gain": best[0] if best else np.nan})
-    board = fa.loc[[r["espn_id"] for r in rows]].assign(
-        drop=[r["drop"] for r in rows], drop_fppg=[r["drop_fppg"] for r in rows], gain=[r["gain"] for r in rows])
-    board["hot_rank"] = board.index.map({i: k for k, i in enumerate(hot.index)})
-
-    moves = [{"move": "Add / drop", "add": f["name"], "add_team": f.team, "add_status": f.injury,
-              "add_fppg": f.fppg, "add_l15": f.l15_fppg, "drop": f["drop"], "drop_fppg": f.drop_fppg, "gain": f.gain}
-             for _, f in board[board.gain >= MIN_ADD_GAIN].iterrows()]
-
-    if len(ir) < 1:
-        # Open IR slot: stash an injured free agent, or move our own injured player there to open a spot
-        for f_idx, f in by_value[by_value.injury.isin(IR_ELIGIBLE)].head(10).iterrows():
-            if not roster_ok([_elig(r) for _, r in active.iterrows()], [_elig(f)]):
-                continue
-            gain = me.value(list(mine.index) + [f_idx]) - base
-            if gain >= MIN_ADD_GAIN:
-                moves.append({"move": "Add + stash on IR", "add": f["name"], "add_team": f.team,
-                              "add_status": f.injury, "add_fppg": f.fppg, "add_l15": f.l15_fppg,
-                              "drop": "-", "drop_fppg": np.nan, "gain": gain})
-        for o_idx, o in active[active.injury.isin(IR_ELIGIBLE)].iterrows():
-            keep = active.drop(index=o_idx)
-            opts = [(me.value(list(mine.index) + [f_idx]) - base, f) for f_idx, f in by_value.head(40).iterrows()
-                    if roster_ok([_elig(r) for _, r in keep.iterrows()] + [_elig(f)], [_elig(o)])]
-            if opts:
-                gain, f = max(opts, key=lambda x: x[0])
-                moves.append({"move": f"Move {o['name']} to IR, then add", "add": f["name"], "add_team": f.team,
-                              "add_status": f.injury, "add_fppg": f.fppg, "add_l15": f.l15_fppg,
-                              "drop": "-", "drop_fppg": np.nan, "gain": gain})
-
-    moves = pd.DataFrame(moves)
-    if len(moves):
-        # If he can go straight to IR, that beats dropping someone for him
-        stashed = set(moves[moves.move == "Add + stash on IR"]["add"])
-        moves = moves[~((moves.move == "Add / drop") & moves["add"].isin(stashed))]
-        moves = moves.sort_values("gain", ascending=False).reset_index(drop=True)
-    return moves, board
-
+# ---------------------------------------------------------------- trades
 
 def _resize(team, ids, keep_ids, col):
     """Make a post-trade roster legal: drop the worst players if it's over ROSTER_SIZE.
@@ -333,16 +204,16 @@ def _resize(team, ids, keep_ids, col):
     pool = team.pool
     ids = list(ids)
     ir_ids = [i for i in team.roster.index if team.roster.at[i, "slot"] == "IR"]
-    ir_elig = [_elig(pool.loc[i]) for i in ir_ids]
+    ir_elig = [elig(pool.loc[i]) for i in ir_ids]
     while len(ids) > L.ROSTER_SIZE:
         for d in sorted((i for i in ids if i not in keep_ids), key=lambda i: pool.at[i, col]):
             trial = [i for i in ids if i != d]
-            if roster_ok([_elig(pool.loc[i]) for i in trial], ir_elig):
+            if roster_ok([elig(pool.loc[i]) for i in trial], ir_elig):
                 ids = trial
                 break
         else:
             return None
-    if not roster_ok([_elig(pool.loc[i]) for i in ids], ir_elig):
+    if not roster_ok([elig(pool.loc[i]) for i in ids], ir_elig):
         return None
     return ids + ir_ids
 
@@ -353,7 +224,7 @@ def trade_ideas(me, others):
     "Looks even" means the other team doesn't lose value when players are judged the way ESPN shows
     them (season average, leaning on ESPN's projection while the sample is small). That's where
     buy-low/sell-high trades come from: we value a slumping star by our blend, while they see his
-    season average.
+    season average. Injured players count only the games we expect after they're back.
     """
     my_active = [i for i in me.roster.index if me.roster.at[i, "slot"] != "IR"]
     my_base = me.value(me.roster.index)
@@ -410,13 +281,22 @@ def trade_ideas(me, others):
 
 # ---------------------------------------------------------------- everything for the dashboard
 
-def build_report(players, rosters, teams, sched, period, cap, anchor=None):
+def build_report(players, rosters, teams, sched, period, today, cap, injury_report, fetch_news,
+                 waiver_ids=(), audit=None):
+    """fetch_news: callable(ids) -> {espn_id: [news items]} (see data_pull.espn.fetch_player_news)."""
     df = add_player_model(players, sched, period)
-    missing = set(rosters.espn_id) - set(df.espn_id)
-    df = df.set_index("espn_id", drop=False)
+    missing = set(rosters.espn_id) - set(df.index)
     rosters = rosters[rosters.espn_id.isin(df.index)]
-
     rostered = set(rosters.espn_id)
+
+    # Injuries + today's news -> availability by day -> games left
+    df = injuries.add_injury_model(df, injury_report, sched, period, today)
+    fa_ids = df[~df.index.isin(rostered) & (df.team != "FA")].sort_values("fppg_adj", ascending=False).index[:NEWS_FA]
+    news_df = news.summarize(fetch_news(list(rostered) + list(fa_ids)))
+    df = news.apply_to_today(df, news_df)
+    avail = injuries.availability(df, sched, period)
+    df = injuries.add_ros_games(df, avail, sched, period)
+
     fa = df[~df.index.isin(rostered) & (df.team != "FA")].copy()
     fa["slot"] = "FA"
     repl = replacement_level(fa)
@@ -426,28 +306,44 @@ def build_report(players, rosters, teams, sched, period, cap, anchor=None):
         r = rosters[rosters.team_id == info.team_id]
         roster = df.loc[r.espn_id].copy()
         roster["slot"] = r.slot.to_numpy()
-        built.append(Team(info, roster, df, sched, period, cap, repl, anchor if info.is_mine else None))
+        built.append(Team(info, roster, df, cap, repl))
     me = next(t for t in built if t.info.is_mine)
     others = [t for t in built if not t.info.is_mine]
 
-    counted, threshold, binding = counted_starts(me.roster, me.starts_left)
+    # Cap: does the injury-aware schedule push us past it (with a safety margin)? If not, threshold = 0
+    active = me.roster.index[me.roster.slot != "IR"]
+    projected = me.used + projected_starts(active, avail)
+    days_left = int(sched.period.max()) - period + 1
+    margin = CAP_MARGIN_START * days_left / (int(sched.period.max()) - int(sched.period.min()) + 1)
+    binding = projected > cap * (1 + margin)
+    counted, threshold = counted_starts(me.roster, me.starts_left) if binding else (me.roster.ros_games, 0.0)
     mine = me.roster.assign(counted=counted)
-    games_left = float(mine.ros_games.sum())
-    moves, board = free_agent_board(me, fa)
+
+    calls = injuries.injury_calls(mine, repl)
+    sim = WeekSim(df, avail, period, repl, me.starts_left, waiver_ids)
+    grid_rows, grid_days = week_grid(sim, mine, sched)
+    moves, board = plan_moves(sim, mine, fa, set(waiver_ids))
+    lineup = today_lineup(mine, threshold, news_df)
 
     return {
         "period": period,
-        "date": sched[sched.period == period].date.iloc[0] if (sched.period == period).any() else None,
+        "date": today,
         "my_team": me.info,
-        "cap": {"total": cap, "used": me.used_est, "left": me.starts_left, "roster_games_left": games_left,
-                "threshold": threshold, "binding": binding, "anchor": anchor},
+        "cap": {"total": cap, "used": me.used, "left": me.starts_left, "projected": projected,
+                "threshold": threshold, "binding": binding, "margin": margin,
+                "roster_games_left": float(mine.ros_games.sum())},
         "replacement": repl,
-        "lineup": today_lineup(mine, threshold),
+        "alerts": build_alerts(lineup, calls, moves, news_df, mine),
+        "lineup": lineup,
+        "injuries": calls,
+        "week": {"rows": grid_rows, "days": grid_days},
         "waivers": moves,
         "fa_board": board,
         "trades": trade_ideas(me, others),
         "roster": mine.sort_values("fppg_adj", ascending=False),
+        "news": news_df,
         "players": df,
+        "standings": teams.sort_values("points", ascending=False),
+        "audit": audit,
         "missing": missing,
-        "teams": [(t.info, t.used_est, t.starts_left) for t in built],
     }

@@ -8,11 +8,16 @@ ESPN's league-defaults endpoint needs no login and returns, for each player:
 Raw JSON is cached in data_pull/data/ so the notebook can re-run offline.
 
 Our private league (rosters, teams, game limits) needs the espn_s2 + SWID login cookies; see fetch_league.
+
+Also from ESPN's public site API (no login): the NBA injury report (status, expected return date, latest
+note) and each player's fantasy news feed.
 """
 
 import json
+import re
 import warnings
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -50,6 +55,8 @@ SLOT_IDS = {0: "PG", 1: "SG", 2: "SF", 3: "PF", 4: "C"}
 
 
 LEAGUE_URL = BASE_URL + "/segments/0/leagues/{league_id}"
+INJURY_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+NEWS_URL = "https://site.api.espn.com/apis/fantasy/v2/games/fba/news/players"
 
 # Lineup slot ids used in league rosters/settings
 LINEUP_SLOTS = {0: "PG", 1: "SG", 2: "SF", 3: "PF", 4: "C", 5: "G", 6: "F", 11: "UTIL", 12: "BE", 13: "IR"}
@@ -102,11 +109,78 @@ def fetch_league(espn_s2, swid, season=SEASON, league_id=LEAGUE_ID):
     """Raw JSON for our private league: teams, members, rosters and settings."""
     return _get(LEAGUE_URL.format(season=season, league_id=league_id),
                 params=[("view", "mTeam"), ("view", "mRoster"), ("view", "mSettings")],
-                cookies={"espn_s2": espn_s2, "SWID": swid})
+                cookies=_cookies(espn_s2, swid))
+
+
+def _cookies(espn_s2, swid):
+    return {"espn_s2": espn_s2, "SWID": swid}
+
+
+def fetch_lineup_day(espn_s2, swid, period, season=SEASON, league_id=LEAGUE_ID):
+    """Every team's lineup for one past scoring period, with each player's stats for that day."""
+    return _get(LEAGUE_URL.format(season=season, league_id=league_id),
+                params=[("view", "mRoster"), ("scoringPeriodId", str(period))], cookies=_cookies(espn_s2, swid))
+
+
+def fetch_waiver_ids(espn_s2, swid, season=SEASON, league_id=LEAGUE_ID):
+    """Ids of players currently on waivers (recently dropped: claim them, they clear in ~24h)."""
+    flt = {"players": {"filterStatus": {"value": ["WAIVERS"]}, "limit": 50,
+                       "sortPercOwned": {"sortPriority": 1, "sortAsc": False}}}
+    data = _get(LEAGUE_URL.format(season=season, league_id=league_id), params=[("view", "kona_player_info")],
+                headers={"X-Fantasy-Filter": json.dumps(flt)}, cookies=_cookies(espn_s2, swid))
+    return {p["id"] for p in data.get("players", [])}
+
+
+def fetch_injury_report():
+    """ESPN's NBA injury report: one row per injured player.
+
+    Columns: espn_id, name, report_status (Out / Day-To-Day / ...), report_date, return_date (date or
+    None), injury (e.g. "Ankle - Fracture"), note. The athlete id only appears in his profile link,
+    and it's the same id the fantasy API uses.
+    """
+    rows = []
+    for team in _get(INJURY_URL).get("injuries", []):
+        for i in team.get("injuries", []):
+            a = i.get("athlete") or {}
+            link = next((l.get("href", "") for l in a.get("links", [])), "")
+            m = re.search(r"/id/(\d+)", link)
+            d = i.get("details") or {}
+            ret = d.get("returnDate")
+            rows.append({
+                "espn_id": int(m.group(1)) if m else None,
+                "name": a.get("displayName", ""),
+                "report_status": i.get("status", ""),
+                "report_date": datetime.fromisoformat(i["date"].replace("Z", "+00:00")).astimezone(ET)
+                               if i.get("date") else None,
+                "return_date": date.fromisoformat(ret) if ret else None,
+                "injury": " - ".join(x for x in (d.get("type"), d.get("detail")) if x and x != "Not Specified"),
+                "note": i.get("shortComment", ""),
+            })
+    return pd.DataFrame(rows, columns=["espn_id", "name", "report_status", "report_date", "return_date",
+                                       "injury", "note"])
+
+
+def fetch_player_news(ids, per_player=3):
+    """{espn_id: [{headline, story, published (ET datetime)}, ...]} newest first, from ESPN's fantasy news.
+
+    Only the Rotowire player blurbs ("X (ankle) ruled out ..."): the feed also carries videos and
+    articles that just mention the player.
+    """
+    def one(pid):
+        try:
+            feed = _get(NEWS_URL, params={"limit": per_player * 4, "playerId": pid}).get("feed", [])
+        except requests.RequestException:
+            return pid, []
+        return pid, [{"headline": a.get("headline", ""), "story": a.get("story", ""),
+                      "published": datetime.fromisoformat(a["published"].replace("Z", "+00:00")).astimezone(ET)}
+                     for a in feed if a.get("published") and a.get("type") == "Rotowire"][:per_player]
+    with ThreadPoolExecutor(8) as ex:
+        return dict(ex.map(one, list(dict.fromkeys(ids))))
 
 
 def parse_league_teams(league, swid):
-    """One row per fantasy team: id, name, abbrev, owner, is_mine (owned by the SWID we logged in with)."""
+    """One row per fantasy team: id, name, abbrev, owner, is_mine (owned by the SWID we logged in with),
+    points so far and starts used (ESPN's games-played total for the team's starting slots)."""
     members = {m["id"]: m.get("displayName") or f"{m.get('firstName', '')} {m.get('lastName', '')}".strip()
                for m in league.get("members", [])}
     rows = []
@@ -119,6 +193,8 @@ def parse_league_teams(league, swid):
             "abbrev": t.get("abbrev", ""),
             "owner": members.get(owners[0], ""),
             "is_mine": swid.upper() in {str(o).upper() for o in owners},
+            "points": t.get("points", 0.0),
+            "starts_used": (t.get("valuesByStat") or {}).get("42", 0.0),
         })
     return pd.DataFrame(rows)
 
