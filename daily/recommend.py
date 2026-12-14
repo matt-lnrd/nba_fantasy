@@ -1,7 +1,10 @@
 """Daily decisions for our team: player values, today's lineup, injuries, the week plan, pickups, trades.
 
 Pipeline (build_report):
-  1. player model: rest-of-season fantasy points per game (fppg) from a blend of sources
+  1. player model: fantasy points per game played (fppg) = points per minute x expected minutes, from
+     game logs, with ESPN's preseason projection as a fading prior (daily/form.py, checked out of sample
+     by daily/calibrate.py). Plus each day's opponent, back-to-back rest risk, ownership trend and
+     teammate absences (shown as context)
   2. injuries: expected return, durability and an availability matrix (player x remaining day);
      today's news can override today's status (daily/injuries.py, daily/news.py)
   3. games cap: ESPN's real starts used + the injury-aware schedule says whether the cap will bind.
@@ -16,14 +19,12 @@ import numpy as np
 import pandas as pd
 
 from data_pull import league_settings as L
-from daily import injuries, news
+from data_pull.league_settings import LAST_SEASON, SEASON
+from daily import form, injuries, news, ownership
 from daily.lineup import assign_lineup, elig, roster_ok
 from daily.planner import WeekSim, plan_moves, team_value, week_grid
 
-# ---- Knobs ----
-# Rest-of-season fppg blend. Each weight ramps up with sample size, then weights are renormalized.
-W_PROJ, W_CUR, W_L15, W_LAST = 0.45, 0.35, 0.10, 0.10
-CUR_FULL_GP, L15_FULL_GP, LAST_FULL_GP = 25, 5, 40
+# ---- Knobs ----  (the player model's own knobs are in daily/form.py)
 CELTICS_BONUS_FPPG = 1.5   # same tiebreaker as the draft; only applied to how WE value players
 
 REPLACEMENT_FA_RANK = 5    # streamer level = fppg of the Nth-best free agent who plays regularly
@@ -33,6 +34,11 @@ MIN_TRADE_GAIN = 25        # rest-of-season points a trade must add to be listed
 TRADE_SEEN_TOLERANCE = 0   # how much the other team may "lose" by season averages and still accept
 MAX_TRADES, MAX_TRADES_PER_TEAM = 12, 4
 NEWS_FA = 40               # free agents whose news we pull (best by our projection)
+LOG_FA, LOG_HOT = 80, 25   # free agents whose game logs we pull: best by value, and best last 15 days
+REST_FLAG = 0.15           # flag players who sit this much more often on the second night of back-to-backs
+                           # (league-wide it's ~9%, so this flags the clear resters)
+MATCHUP_FLAG = 0.03        # flag a week whose opponents add or take away this much
+MATE_NOTE_MIN = 2.0        # show a teammate split when his minutes move at least this much without him
 # Bench healthy players to save starts only when the projection clears the cap by this margin. The
 # projection assumes perfect lineups and normal health, so early in the season it runs high, and a
 # start skipped now is a sure point given up for one that may never get used. The margin shrinks
@@ -42,36 +48,97 @@ CAP_MARGIN_START = 0.15
 
 # ---------------------------------------------------------------- player model
 
-def _ramp(gp, full):
-    return np.clip(pd.to_numeric(gp, errors="coerce").fillna(0) / full, 0, 1)
+def add_player_model(players, sched, period, logs=None):
+    """Add fppg (points per game played from here), the 'seen' fppg other managers go by, and today's game.
 
-
-def add_player_model(players, sched, period):
-    """Add fppg (rest-of-season blend), the 'seen' fppg other managers go by, and today's game."""
-    df = players.copy()
-    parts = [(W_PROJ, "proj_fppg", 1.0), (W_CUR, "cur_fppg", _ramp(df.cur_gp, CUR_FULL_GP)),
-             (W_L15, "l15_fppg", _ramp(df.l15_gp, L15_FULL_GP)), (W_LAST, "last_fppg", _ramp(df.last_gp, LAST_FULL_GP))]
-    num = np.zeros(len(df))
-    den = np.zeros(len(df))
-    for w, col, ramp in parts:
-        has = df[col].notna().to_numpy()
-        wt = np.where(has, w * np.asarray(ramp, dtype=float), 0.0)
-        num += wt * df[col].fillna(0).to_numpy()
-        den += wt
-    df["fppg"] = np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+    Players with game logs get the full model (daily/form.py); the rest get the same shrinkage applied
+    to ESPN's season and last-15-day splits. Returns (players indexed by espn_id, form table for players
+    with logs).
+    """
+    df = players.set_index("espn_id", drop=False)
+    prior = form.priors(df)
+    model = form.aggregate_form(df, prior)
+    logged = pd.DataFrame()
+    if logs is not None and len(logs):
+        cur = logs[logs.season == SEASON]
+        logged = form.player_form(cur, prior.loc[prior.index.isin(cur.espn_id.unique())])
+        model.loc[logged.index, model.columns] = logged[model.columns]
+    df = df.join(model)
+    df["fppg"] = df.form_fppg.astype(float)
+    df["has_log"] = df.index.isin(logged.index)
     df = df[df.fppg.notna()].copy()
     df["celtic"] = df.team == L.CELTICS_ABBREV
     df["fppg_adj"] = df.fppg + np.where(df.celtic, CELTICS_BONUS_FPPG, 0)
-    prior = df.proj_fppg.fillna(df.fppg)
+    proj = df.proj_fppg.fillna(df.fppg)
     gp = np.where(df.cur_fppg.notna(), df.cur_gp.fillna(0), 0)
-    df["seen_fppg"] = (prior * SEEN_PRIOR_GAMES + df.cur_fppg.fillna(0) * gp) / (SEEN_PRIOR_GAMES + gp)
+    df["seen_fppg"] = (proj * SEEN_PRIOR_GAMES + df.cur_fppg.fillna(0) * gp) / (SEEN_PRIOR_GAMES + gp)
     df["trend"] = df.l15_fppg - df.cur_fppg
 
     today = sched[sched.period == period].set_index("team")
     df["today_opp"] = df.team.map(lambda t: ("vs " if today.at[t, "home"] else "@") + today.at[t, "opp"]
                                   if t in today.index else "")
     df["today_start"] = df.team.map(today.start) if len(today) else pd.NaT
-    return df.set_index("espn_id", drop=False)
+    return df, logged
+
+
+def log_targets(df, rostered):
+    """Whose game logs to pull: every rostered player, the best free agents by value and by the last 15
+    days, and the key players on their teams (for teammate splits; they also cover every team's games,
+    which the matchup numbers need)."""
+    fa = df[~df.index.isin(rostered) & (df.team != "FA")]
+    ids = list(rostered) + list(fa.sort_values("fppg", ascending=False).index[:LOG_FA]) \
+        + list(fa[fa.l15_gp >= 2].sort_values("l15_fppg", ascending=False).index[:LOG_HOT])
+    teams = set(df.loc[df.index.isin(ids), "team"])
+    ids += list(df[df.team.isin(teams) & (df.fppg >= form.TEAMMATE_MIN_FPPG)].index)
+    return list(dict.fromkeys(ids))
+
+
+def day_points(df, sched, periods, logs, abbrev):
+    """player x day expected points if he plays (fppg_adj x that day's opponent), and the opponent table."""
+    opp = sched.pivot_table(index="team", columns="period", values="opp", aggfunc="first").reindex(columns=periods)
+    mult_by_team = pd.Series(dtype=float)
+    if logs is not None and len(logs) and abbrev:
+        idx, _ = form.team_points_allowed(logs)
+        mult_by_team = form.matchup_mult(idx).rename(index=abbrev)
+    mult = opp.apply(lambda col: col.map(mult_by_team)).astype(float).fillna(1.0)
+    m = mult.reindex(df.team).fillna(1.0).to_numpy()
+    return pd.DataFrame(df.fppg_adj.to_numpy()[:, None] * m, index=df.index, columns=periods), mult
+
+
+def add_signals(df, effects, period, rest):
+    """Short, explainable flags per player: role change, ownership rising, back-to-back rest habit,
+    this week's matchups, and key teammates who are out (with his minutes split)."""
+    names = df["name"]
+    out_now = set(df.index[df.back_period > period])
+    mate_notes = {}
+    for e in effects.itertuples() if len(effects) else []:
+        if e.mate_id in out_now and e.mate_id in names.index and abs(e.raw_min) >= MATE_NOTE_MIN:
+            mate_notes.setdefault(e.espn_id, []).append(
+                (f"{names[e.mate_id].split()[-1]} out: {e.raw_min:+.1f} min", "none",
+                 f"His minutes without {names[e.mate_id]} ({e.n_without} games) vs his last {e.n_with} with him. "
+                 "Context only: recent minutes already carry most of this."))
+    signals = []
+    for pid, r in df.iterrows():
+        s = []
+        if r.role == "up":
+            s.append((f"Role ↑ {r.min_recent:.0f} min", "start", f"Last {form.ROLE_GAMES} games {r.min_recent:.1f} min vs "
+                      f"{r.min_before:.1f} before"))
+        elif r.role == "down":
+            s.append((f"Role ↓ {r.min_recent:.0f} min", "sit", f"Last {form.ROLE_GAMES} games {r.min_recent:.1f} min vs "
+                      f"{r.min_before:.1f} before"))
+        if r.rising:
+            change = (f"+{r.own_7d:.0f}% rostered in {r.own_days:.0f}d" if r.own_7d == r.own_7d
+                      else f"+{r.own_change:.1f}% rostered (ESPN)")
+            s.append(("Rising", "move", change + " across ESPN leagues"))
+        if rest is not None and rest.get(pid, 0) >= REST_FLAG:
+            s.append((f"Rests on B2Bs", "inj", f"Sits {rest[pid]:.0%} more often on the second night of back-to-backs "
+                      "(this season and last)"))
+        if r.games_week >= 1 and abs(r.matchup_week - 1) >= MATCHUP_FLAG:
+            soft = r.matchup_week > 1
+            s.append((f"{'Soft' if soft else 'Tough'} week {100 * (r.matchup_week - 1):+.0f}%", "start" if soft else "sit",
+                      "This week's opponents' points allowed vs league average"))
+        signals.append(s + mate_notes.get(pid, []))
+    return signals
 
 
 def replacement_level(fa):
@@ -124,7 +191,7 @@ def today_lineup(mine, threshold, news_df):
     """
     active = mine[mine.slot != "IR"]
     plays = (active.today_opp != "") & (active.today_prob > 0)
-    active = active.assign(plays=plays, expected=active.fppg_adj * active.today_prob)
+    active = active.assign(plays=plays, expected=active.fppg_adj * active.matchup_today * active.today_prob)
     starters = active[plays & (active.fppg_adj >= threshold)].sort_values("expected", ascending=False)
     slots = assign_lineup([elig(r) for _, r in starters.iterrows()], starters.slot.tolist())
     slot_by_id = {starters.index[p]: s for p, s in slots.items()}
@@ -148,6 +215,9 @@ def today_lineup(mine, threshold, news_df):
         elif slot != "BE":
             call = "START"
             why = f"game-time decision: check before {tip}" if r.today_prob < 1 else ""
+            if r.b2b_today and r.rest_risk >= REST_FLAG:
+                why = (why + "; " if why else "") + (f"2nd night of a back-to-back: he sits {r.rest_risk:.0%} more "
+                                                     "often, check the 5:30 PM report")
         else:
             call = "SIT"
             why = (f"below the {threshold:.1f} cap threshold; save the start" if r.fppg_adj < threshold
@@ -158,12 +228,13 @@ def today_lineup(mine, threshold, news_df):
         rows.append({"espn_id": idx, "slot": slot, "current": r.slot, "move": move, "call": call,
                      "name": r["name"], "team": r.team, "opp": r.today_opp, "tip": tip, "status": r.status,
                      "prob": r.today_prob, "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg,
+                     "matchup": r.matchup_today if has_game else np.nan, "minutes": r.minutes,
                      "flags": news_df.at[idx, "flags"] if idx in news_df.index else [], "why": why})
     for idx, r in mine[mine.slot == "IR"].iterrows():
         rows.append({"espn_id": idx, "slot": "IR", "current": "IR", "move": "", "call": "IR", "name": r["name"],
                      "team": r.team, "opp": r.today_opp, "tip": "", "status": r.status, "prob": 0.0,
-                     "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg,
-                     "flags": news_df.at[idx, "flags"] if idx in news_df.index else [], "why": ""})
+                     "fppg": r.fppg, "season_avg": r.cur_fppg, "l15_avg": r.l15_fppg, "matchup": np.nan,
+                     "minutes": r.minutes, "flags": news_df.at[idx, "flags"] if idx in news_df.index else [], "why": ""})
     out = pd.DataFrame(rows)
     order = {s: i for i, s in enumerate(dict.fromkeys(L.STARTING_SLOTS + ["BE", "IR"]))}
     return out.assign(_o=out.slot.map(order)).sort_values(["_o", "fppg"], ascending=[True, False]) \
@@ -190,6 +261,9 @@ def build_alerts(lineup, calls, moves, news_df, mine):
     for pid, n in news_df[news_df.is_new].iterrows() if len(news_df) else []:
         if pid in mine.index and set(n["flags"]) & {"Ruled out", "Questionable", "Long-term", "Minutes limit"}:
             alerts.append({"level": "med", "text": f"News · {mine.at[pid, 'name']}: {n.headline}"})
+    for pid, r in mine[(mine.role == "down") & (mine.slot != "IR")].iterrows():
+        alerts.append({"level": "low", "text": f"Role change: {r['name']} is down to {r.min_recent:.0f} min over his "
+                                               f"last {form.ROLE_GAMES} games (was {r.min_before:.0f})"})
     return alerts
 
 
@@ -282,20 +356,51 @@ def trade_ideas(me, others):
 # ---------------------------------------------------------------- everything for the dashboard
 
 def build_report(players, rosters, teams, sched, period, today, cap, injury_report, fetch_news,
-                 waiver_ids=(), audit=None):
-    """fetch_news: callable(ids) -> {espn_id: [news items]} (see data_pull.espn.fetch_player_news)."""
-    df = add_player_model(players, sched, period)
+                 waiver_ids=(), audit=None, fetch_logs=None, last_sched=None, abbrev=None, pregame=False):
+    """fetch_news: callable(ids) -> {espn_id: [news items]} (see data_pull.espn.fetch_player_news).
+    fetch_logs: callable(ids) -> (game logs, failed ids) (see daily.gamelogs.fetch_logs); without it the
+    model runs on ESPN's season splits only. last_sched: last season's schedule (back-to-back history).
+    abbrev: {ESPN team id: abbreviation}. pregame: the injury report already lists tonight's rest days."""
+    df, _ = add_player_model(players, sched, period)
     missing = set(rosters.espn_id) - set(df.index)
     rosters = rosters[rosters.espn_id.isin(df.index)]
     rostered = set(rosters.espn_id)
+
+    # Game logs -> the full player model, team defense, back-to-back habits, teammate splits
+    logs, failed, effects, rest = None, set(), pd.DataFrame(), None
+    if fetch_logs:
+        logs, failed = fetch_logs(log_targets(df, rostered))
+        df, logged = add_player_model(players, sched, period, logs)
+        cur = logs[logs.season == SEASON]
+        effects = form.teammate_effects(cur, logged)
+        if last_sched is not None and abbrev:
+            counts = form.b2b_counts(logs, {SEASON: sched, LAST_SEASON: last_sched}, abbrev, asof=today)
+            known, league_rest = form.b2b_rest(counts)
+            rest = known.reindex(df.index).fillna(league_rest)
+    df["rest_risk"] = rest if rest is not None else 0.0
+    df = ownership.add_trend(df, today)
 
     # Injuries + today's news -> availability by day -> games left
     df = injuries.add_injury_model(df, injury_report, sched, period, today)
     fa_ids = df[~df.index.isin(rostered) & (df.team != "FA")].sort_values("fppg_adj", ascending=False).index[:NEWS_FA]
     news_df = news.summarize(fetch_news(list(rostered) + list(fa_ids)))
     df = news.apply_to_today(df, news_df)
-    avail = injuries.availability(df, sched, period)
+    avail = injuries.availability(df, sched, period, rest, rest_today=not pregame)
     df = injuries.add_ros_games(df, avail, sched, period)
+
+    # Each day's opponent -> expected points per day; teammate effects only if turned on (form.py)
+    week = [p for p in avail.columns if p < period + 7]
+    pts, mult = day_points(df, sched, week, logs[logs.season == SEASON] if logs is not None else None, abbrev)
+    if form.TEAMMATE_IN_VALUE and len(effects):
+        mate_out = pd.DataFrame({p: (df.back_period > p).astype(float) for p in week})
+        pts = pts + form.teammate_adjust(effects, mate_out, df.fppg).reindex(pts.index).fillna(0.0)
+    m = mult.reindex(df.team).fillna(1.0)
+    m.index = df.index
+    df["matchup_today"] = m[period] if period in m.columns else 1.0
+    games = avail[week].gt(0).to_numpy()
+    df["matchup_week"] = np.where(games.any(axis=1), (m[week].to_numpy() * games).sum(axis=1) / np.maximum(games.sum(axis=1), 1), 1.0)
+    df["b2b_today"] = form.second_nights(sched, [period]).reindex(df.team).fillna(0).to_numpy()[:, 0] > 0
+    df["signals"] = add_signals(df, effects, period, rest)
 
     fa = df[~df.index.isin(rostered) & (df.team != "FA")].copy()
     fa["slot"] = "FA"
@@ -320,7 +425,7 @@ def build_report(players, rosters, teams, sched, period, today, cap, injury_repo
     mine = me.roster.assign(counted=counted)
 
     calls = injuries.injury_calls(mine, repl)
-    sim = WeekSim(df, avail, period, repl, me.starts_left, waiver_ids)
+    sim = WeekSim(df, avail, period, repl, me.starts_left, waiver_ids, pts=pts)
     grid_rows, grid_days = week_grid(sim, mine, sched)
     moves, board = plan_moves(sim, mine, fa, set(waiver_ids))
     lineup = today_lineup(mine, threshold, news_df)
@@ -346,4 +451,6 @@ def build_report(players, rosters, teams, sched, period, today, cap, injury_repo
         "standings": teams.sort_values("points", ascending=False),
         "audit": audit,
         "missing": missing,
+        "model": {"logs": int(df.has_log.sum()), "log_failed": len(failed), "effects": effects,
+                  "league_rest": float(np.median(rest)) if rest is not None else None},
     }

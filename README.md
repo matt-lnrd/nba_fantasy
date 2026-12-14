@@ -20,13 +20,20 @@ Pages are free for a public repo.
 
 | Module | What it does |
 |---|---|
+| [daily/form.py](daily/form.py) | Player value from game logs ([daily/gamelogs.py](daily/gamelogs.py)): points per minute (this season, pulled toward ESPN's preseason projection while the sample is small) × expected minutes (recent games count most, so role changes show fast). Also each opponent's points allowed (matchups), back-to-back rest habits, and with/without splits for injured teammates (shown as context). |
 | [daily/injuries.py](daily/injuries.py) | When each injured player is back (report date, or a default by status). Durability = share of his team's games he plays. Together they give the chance he plays each remaining day. |
 | [daily/news.py](daily/news.py) | Latest Rotowire blurb per player, with flags (Ruled out, Questionable, Minutes limit, Starting…). Today's status news updates today's chance of playing. |
-| [daily/recommend.py](daily/recommend.py) | Rest-of-season points per game (a blend of ESPN's projection, this season, last 15 days and last season). The games cap: ESPN's real starts used plus the projection; you only bench to save starts if it clearly binds. Today's lineup: everyone likely to play starts, best first. Trade ideas. |
-| [daily/planner.py](daily/planner.py) | Simulates the next 7 days of lineups to find idle starting slots, then plans up to 3 pickups. Each is scored on this week's extra starts plus value after the week. |
+| [daily/recommend.py](daily/recommend.py) | Puts it together: player values, daily expected points (matchups), flags (role change, Rising % rostered from [daily/ownership.py](daily/ownership.py), rests on back-to-backs). The games cap: ESPN's real starts used plus the projection; you only bench to save starts if it clearly binds. Today's lineup: everyone likely to play starts, best first. Trade ideas. |
+| [daily/planner.py](daily/planner.py) | Simulates the next 7 days of lineups to find idle starting slots, then plans up to 3 pickups. Each is scored on this week's extra starts plus value after the week; a long-run pickup must also be 2+ pts per game better than who it replaces (smaller edges are model noise). |
 | [daily/audit.py](daily/audit.py) | Rebuilds every team's daily lineups from ESPN: points left on the bench, idle slots, injured starters, and a 14-day backtest of the current rules. |
 
 Tuning knobs are at the top of each module.
+
+**Checking the model.** `python3 -m daily.calibrate` backtests the player model out of sample: standing on
+past dates, it predicts each player's next games and compares against ESPN's projection, season averages
+and the old blend, fits the knobs in `daily/form.py` on earlier dates and scores them on a later holdout.
+It also tests the teammate, matchup and back-to-back adjustments. Results go to [docs/model.md](docs/model.md).
+Re-run it every few weeks and update the knobs if the fitted values move.
 
 ### Run it locally
 

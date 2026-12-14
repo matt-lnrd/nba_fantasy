@@ -23,7 +23,7 @@ import requests
 
 from data_pull import espn
 from data_pull import league_settings as L
-from daily import audit, dashboard, recommend
+from daily import audit, dashboard, gamelogs, ownership, recommend
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -76,8 +76,11 @@ def main(argv=None):
     mode = args.mode if args.mode != "auto" else ("pregame" if now.hour >= 14 else "morning")
     pulled_at = now.isoformat(timespec="seconds")
     sched = espn.fetch_schedule()
+    last_sched = espn.fetch_schedule(L.LAST_SEASON)
     period = espn.fetch_current_period()
-    players = espn.parse_players(espn.fetch_players_raw(), espn.fetch_pro_teams())
+    abbrev = espn.fetch_pro_teams()
+    players = espn.parse_players(espn.fetch_players_raw(), abbrev)
+    ownership.save_snapshot(players, now.date())
     try:
         league = espn.fetch_league(s2, swid)
     except requests.HTTPError as e:
@@ -96,7 +99,8 @@ def main(argv=None):
 
     report = recommend.build_report(players, rosters, teams, sched, period, now.date(), cap,
                                     espn.fetch_injury_report(), espn.fetch_player_news,
-                                    espn.fetch_waiver_ids(s2, swid))
+                                    espn.fetch_waiver_ids(s2, swid), fetch_logs=gamelogs.fetch_logs,
+                                    last_sched=last_sched, abbrev=abbrev, pregame=mode == "pregame")
     first = (league.get("status") or {}).get("firstScoringPeriod", 1)
     my_id = int(teams[teams.is_mine].team_id.iloc[0])
     report["audit"] = audit.build_audit(s2, swid, first, period, my_id, report["players"].fppg_adj.to_dict())
@@ -114,6 +118,9 @@ def main(argv=None):
           f"{len(report['trades'])} trade ideas. Cap: {c['used']:.0f} used + {c['projected'] - c['used']:.0f} "
           f"projected of {c['total']:.0f} ({'binding' if c['binding'] else 'not binding'}), "
           f"threshold {c['threshold']:.1f}")
+    md = report["model"]
+    print(f"Model: game logs for {md['logs']} players ({md['log_failed']} failed), "
+          f"{len(md['effects'])} teammate splits")
     print(f"Wrote {out}")
     if args.open:
         webbrowser.open(out.resolve().as_uri())

@@ -301,6 +301,7 @@ def parse_players(players, teams, season=SEASON, last_season=LAST_SEASON):
             "espn_adp": ownership.get("averageDraftPosition"),
             "espn_rank": (info.get("draftRanksByRankType") or {}).get("STANDARD", {}).get("rank"),
             "pct_owned": ownership.get("percentOwned"),
+            "own_change": ownership.get("percentChange"),   # ESPN's recent change in % rostered (points)
         }
         for prefix, line in (("proj", proj), ("last", last), ("cur", cur), ("l7", l7), ("l15", l15), ("l30", l30)):
             line = line or {}

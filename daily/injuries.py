@@ -15,6 +15,8 @@ from datetime import timedelta
 import numpy as np
 import pandas as pd
 
+from daily.form import second_nights
+
 # ---- Knobs ----
 # Days out when the injury report has no return date
 DEFAULT_DAYS_OUT = {"DAY_TO_DAY": 1, "QUESTIONABLE": 1, "DOUBTFUL": 2, "OUT": 5, "INJURY_RESERVE": 30,
@@ -98,14 +100,28 @@ def add_injury_model(df, report, sched, period, today):
     return df
 
 
-def availability(df, sched, period):
-    """Chance each player plays on each remaining day (player x period), 0 on days his team is off."""
+def availability(df, sched, period, rest=None, rest_today=True):
+    """Chance each player plays on each remaining day (player x period), 0 on days his team is off.
+
+    rest: extra chance each player sits the second night of a back-to-back (daily/form.py). It moves
+    expected games off those nights onto his other nights, keeping his total: durability already
+    counts rest days. rest_today=False once the pre-game injury report is out (rest days are on it).
+    """
     periods = np.arange(period, int(sched.period.max()) + 1)
     games = pd.crosstab(sched.team, sched.period).reindex(columns=periods, fill_value=0).clip(upper=1)
     has_game = np.nan_to_num(games.reindex(df.team).to_numpy(dtype=float))
     back = df.back_period.to_numpy()[:, None]
     avail = has_game * (periods[None, :] >= back) * df.durability.to_numpy()[:, None]
+    if rest is not None:
+        b2b = np.nan_to_num(second_nights(sched, periods).reindex(df.team).to_numpy(dtype=float))
+        factor = 1 - rest.reindex(df.index).fillna(0).to_numpy()[:, None] * b2b
+        future = avail[:, 1:]
+        kept = (future * factor[:, 1:]).sum(axis=1)
+        norm = np.where(kept > 0, future.sum(axis=1) / np.where(kept > 0, kept, 1), 1.0)[:, None]
+        avail[:, 1:] = np.minimum(future * factor[:, 1:] * norm, 1.0)
     avail[:, 0] = has_game[:, 0] * df.today_prob.to_numpy()
+    if rest is not None and rest_today:
+        avail[:, 0] *= factor[:, 0]
     return pd.DataFrame(avail, index=df.index, columns=periods)
 
 

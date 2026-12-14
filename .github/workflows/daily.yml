@@ -38,20 +38,22 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -r requirements.txt
-      # Past days' lineups never change: keep them between runs so the season audit only fetches new days
+      # Kept between runs: past days' lineups and last season's game logs never change (so only new ones
+      # are fetched), and the daily ownership snapshots give the 7-day "Rising" trend
       - uses: actions/cache@v4
         with:
-          path: data_pull/data/lineups
-          key: lineups-${{ github.run_id }}
-          restore-keys: lineups-
+          path: |
+            data_pull/data/lineups
+            data_pull/data/gamelogs
+            data_pull/data/ownership
+          key: data-${{ github.run_id }}
+          restore-keys: data-
       - name: Build dashboard
         run: python -m daily.run --out site/index.html --mode ${{ github.event.schedule == '30 22 * * *' && 'pregame' || 'auto' }}
         env:
           ESPN_S2: ${{ secrets.ESPN_S2 }}
           SWID: ${{ secrets.SWID }}
           MY_TEAM_ID: ${{ vars.MY_TEAM_ID }}
-          GAMES_USED: ${{ vars.GAMES_USED }}
-          GAMES_USED_DATE: ${{ vars.GAMES_USED_DATE }}
           BUILD_TRIGGER: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 22 * * *' && 'Pre-game' || 'Morning') || github.event_name == 'push' && 'Code update' || inputs.source == 'dashboard' && 'Refresh button' || 'Manual run' }}
       - uses: actions/upload-pages-artifact@v3
         with:

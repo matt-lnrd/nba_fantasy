@@ -14,6 +14,9 @@ from daily.lineup import assign_lineup, elig, roster_ok
 
 DAYS = 7
 MIN_ADD_GAIN = 15          # points a move must add (this week + rest of season) to be listed
+MIN_FPPG_EDGE = 2.0        # a pickup that pays off mostly after this week must beat the player he replaces
+                           # by this much per game (model value, before the Celtics tiebreaker): smaller
+                           # edges are inside the model's error (docs/model.md), so acting on them is churn
 DROP_TIE_POINTS = 10       # drop the weakest player unless dropping someone else gains this much more
 WAIVER_DELAY_DAYS = 2      # a waiver claim can't play until it clears
 N_VALUE, N_HOT = 30, 12    # free agents considered: best by our projection + hottest last 15 days
@@ -33,15 +36,21 @@ def team_value(fppg, games, starts_left, repl):
 
 
 class WeekSim:
-    """Scores a roster: this week's simulated starting points + value after the week."""
+    """Scores a roster: this week's simulated starting points + value after the week.
 
-    def __init__(self, pool, avail, period, repl, starts_left, waiver_ids=(), col="fppg_adj"):
+    pts: optional player x day expected points if he plays (his value adjusted for that day's opponent).
+    Without it every day uses pool[col].
+    """
+
+    def __init__(self, pool, avail, period, repl, starts_left, waiver_ids=(), col="fppg_adj", pts=None):
         self.pool, self.repl, self.col = pool, repl, col
         self.periods = [p for p in avail.columns if p < period + DAYS]
         self.avail = avail[self.periods].copy()
         for pid in set(waiver_ids) & set(self.avail.index):
             self.avail.loc[pid, [p for p in self.periods if p < period + WAIVER_DELAY_DAYS]] = 0.0
         self.value = pool[col]
+        self.pts = (pts[self.periods] if pts is not None
+                    else pd.DataFrame({p: self.value for p in self.periods})).reindex(self.avail.index)
         self.games_after = (pool.ros_games - pool.games_week).clip(lower=0)
         self.starts_left_after = starts_left
         self._elig = {}
@@ -54,12 +63,13 @@ class WeekSim:
     def day_lineup(self, ids, p):
         """Best legal lineup on day p: players likely to play, highest expected points first."""
         col = self.avail[p]
-        cand = sorted((i for i in ids if col.get(i, 0) > 0), key=lambda i: -self.value[i] * col[i])
+        pts = self.pts[p]
+        cand = sorted((i for i in ids if col.get(i, 0) > 0), key=lambda i: -pts[i] * col[i])
         slots = assign_lineup([self.elig(i) for i in cand])
         return {cand[k]: s for k, s in slots.items()}
 
     def week_points(self, ids):
-        return sum(self.value[i] * self.avail.at[i, p] for p in self.periods for i in self.day_lineup(ids, p))
+        return sum(self.pts.at[i, p] * self.avail.at[i, p] for p in self.periods for i in self.day_lineup(ids, p))
 
     def after_value(self, ids):
         ids = list(ids)
@@ -97,7 +107,7 @@ def week_grid(sim, mine, sched):
         starters = len(lineups[p])
         days.append({"period": p, "date": d.iloc[0] if len(d) else None, "starters": starters,
                      "idle": len(L.STARTING_SLOTS) - starters,
-                     "points": sum(sim.value[i] * sim.avail.at[i, p] for i in lineups[p])})
+                     "points": sum(sim.pts.at[i, p] * sim.avail.at[i, p] for i in lineups[p])})
     return rows, days
 
 
@@ -141,6 +151,10 @@ def free_agent_moves(sim, mine, fa, waiver_ids=(), ir_slots=1):
 
     moves = []
     for f_idx, f in board[board.gain >= MIN_ADD_GAIN].iterrows():
+        long_run = f.week_gain < MIN_ADD_GAIN
+        if long_run and f.drop_id is not None and not pd.isna(f.drop_id) \
+                and f.fppg - mine.at[f.drop_id, "fppg"] < MIN_FPPG_EDGE:     # model value: the Celtics
+            continue                                                          # tiebreaker can't force a move
         moves.append({"move": "Claim off waivers" if f.waivers else "Add", "add_id": f_idx, "add": f["name"],
                       "add_team": f.team, "add_status": f.status, "games_week": f.games_week, "add_fppg": f.fppg,
                       "add_l15": f.l15_fppg, "drop_id": f.drop_id, "drop": f["drop"], "drop_fppg": f.drop_fppg,

@@ -8,7 +8,7 @@ import pandas as pd
 
 from data_pull.espn import ET
 from daily.audit import RECENT_DAYS
-from daily.planner import MIN_ADD_GAIN
+from daily.planner import MIN_ADD_GAIN, MIN_FPPG_EDGE
 
 CSS = """
 :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --muted:#667085; --line:#e4e7ec;
@@ -31,8 +31,9 @@ th, td { padding:6px 8px; border-bottom:1px solid var(--line); text-align:left; 
 th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
 td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
 td.why { white-space:normal; color:var(--muted); min-width:180px; }
+td.player { white-space:normal; min-width:200px; max-width:320px; }
 td.news { white-space:normal; min-width:300px; font-size:12px; line-height:1.35; }
-.pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:700; }
+.pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap; margin:1px 0; }
 .start { background:var(--good-bg); color:var(--good); } .sit { background:var(--bad-bg); color:var(--bad); }
 .inj { background:var(--warn-bg); color:var(--warn); }
 .none { background:var(--line); color:var(--muted); } .move { background:var(--accent); color:var(--card); }
@@ -99,6 +100,26 @@ def _flags(flags):
     return "".join(f' <span class="pill {FLAG_CLASS.get(f, "none")}">{escape(f)}</span>' for f in (flags or []))
 
 
+def _signals(sig):
+    """Model flags: (text, pill class, tooltip) tuples from recommend.add_signals."""
+    return "".join(f' <span class="pill {c}" title="{escape(tip)}">{escape(t)}</span>' for t, c, tip in (sig or []))
+
+
+def _mins(x):
+    """Expected minutes, with recent vs before when they differ."""
+    if pd.isna(x.minutes):
+        return "–"
+    tip = (f' title="last games {x.min_recent:.1f} vs {x.min_before:.1f} before"'
+           if not pd.isna(x.min_recent) and not pd.isna(x.min_before) else "")
+    return f'<span{tip}>{x.minutes:.0f}</span>'
+
+
+def _matchup(m):
+    if m is None or pd.isna(m) or abs(m - 1) < 0.01:
+        return '<span class="sub">–</span>'
+    return f'<span class="{"up" if m > 1 else "down"}">{100 * (m - 1):+.0f}%</span>'
+
+
 def _news_cell(news, pid):
     if pid not in news.index:
         return '<span class="sub">–</span>'
@@ -161,11 +182,12 @@ def _lineup_section(r):
             chance = f"{x.prob:.0%}" if x.opp else "–"
             out.append([escape(x.slot), escape(x["name"]) + _status(x.status) + _flags(x["flags"]), game, escape(x.tip),
                         chance, f'<span class="pill {PILL[x.call]}">{x.call}</span>', move, _f(x.fppg),
-                        _f(x.season_avg), _f(x.l15_avg), escape(x.why)])
+                        _matchup(x.matchup), _f(x.minutes, 0), _f(x.season_avg), _f(x.l15_avg), escape(x.why)])
         return out
 
     headers = [("Slot", False), ("Player", False), ("Game", False), ("Tip (ET)", False), ("Plays", True), ("", False),
-               ("ESPN", False), ("Proj", True), ("Season", True), ("L15", True), ("Why", "why")]
+               ("ESPN", False), ("Proj", True), ("Opp", True), ("Min", True), ("Season", True), ("L15", True),
+               ("Why", "why")]
     starters, bench = lu[~lu.slot.isin(["BE", "IR"])], lu[lu.slot.isin(["BE", "IR"])]
     playing = int((starters.call == "START").sum())
     moves_in, moves_out = lu[lu.move.str.startswith("Move in")], lu[lu.move == "Move to bench"]
@@ -179,7 +201,8 @@ def _lineup_section(r):
         todo = '<div class="callout ok">Your ESPN lineup already starts everyone who plays today.</div>'
     return (f'<section><h2>Today\'s lineup</h2><p class="sub">{playing} of your players start today. Everyone with a '
             'game goes in, best first. Players without a game stay put (ESPN lets slots sit empty). '
-            '"Plays" = chance he suits up, from the injury report and today\'s news. Proj = our rest-of-season FPPG.</p>'
+            '"Plays" = chance he suits up, from the injury report and today\'s news. Proj = expected fantasy points '
+            'per game played; Opp = how today\'s opponent moves that (points allowed); Min = expected minutes.</p>'
             + todo + "<h3>Starters</h3>" + _table(headers, rows(starters))
             + "<h3>Bench</h3>" + _table(headers, rows(bench)) + "</section>")
 
@@ -201,8 +224,9 @@ def _week_section(r):
             f"<tbody>{body}</tbody></table></div>")
     plan = r["waivers"]
     if plan is None or not len(plan):
-        plan_html = ('<div class="callout ok">No pickup beats your roster by enough to bother this week '
-                     f'(+{MIN_ADD_GAIN} pts).</div>')
+        plan_html = ('<div class="callout ok">No pickup beats your roster by enough to bother: a move needs '
+                     f'+{MIN_ADD_GAIN} pts, and one that pays off after this week must be {MIN_FPPG_EDGE:.0f}+ pts '
+                     'per game better than the player he replaces (smaller edges are within the model\'s error).</div>')
     else:
         prow = [[str(x.step), escape(x.move), escape(x["add"]) + _status(x.add_status), escape(x.add_team),
                  _f(x.games_week, 0), _f(x.add_fppg), escape(x["drop"]), _f(x.drop_fppg), _gain(x.week_gain),
@@ -246,22 +270,24 @@ def _gain(x):
 
 def _free_agent_section(r):
     board, news = r["fa_board"], r["news"]
-    headers = [("Player", False), ("Team", False), ("Pos", False), ("Wk games", True), ("Proj", True),
-               ("Season", True), ("L15", True), ("Trend", True), ("% own", True), ("Best drop", False),
+    headers = [("Player", "player"), ("Team", False), ("Pos", False), ("Wk games", True), ("Proj", True),
+               ("Min", True), ("Season", True), ("L15", True), ("% own", True), ("Best drop", False),
                ("This wk", True), ("Total", True), ("Latest news", "news")]
 
     def rows(part):
         return [[escape(x["name"]) + _status(x.status) + (' <span class="pill none">Waivers</span>' if x.waivers else "")
-                 + _flags(news.at[i, "flags"] if i in news.index else []),
-                 escape(x.team), escape(x.eligible), _f(x.games_week, 1), _f(x.fppg), _f(x.cur_fppg), _f(x.l15_fppg),
-                 _trend(x.trend), _f(x.pct_owned, 0), escape(x["drop"]), _gain(x.week_gain), _gain(x.gain),
+                 + _flags(news.at[i, "flags"] if i in news.index else []) + _signals(x.signals),
+                 escape(x.team), escape(x.eligible), _f(x.games_week, 1), _f(x.fppg), _mins(x), _f(x.cur_fppg),
+                 _f(x.l15_fppg), _f(x.pct_owned, 0), escape(x["drop"]), _gain(x.week_gain), _gain(x.gain),
                  _news_cell(news, i)] for i, x in part.iterrows()]
 
     best = board.sort_values("gain", ascending=False).head(15)
     hot = board[board.hot_rank.notna()].sort_values("hot_rank").head(10)
     return ('<section><h2>Free agents</h2><p class="sub">Every candidate\'s best single move. "This wk" = points from '
             'extra starts in the next 7 days; "Total" adds value after the week. Positions and the 4-center max are '
-            'checked. The pickup plan above makes these one at a time.</p>'
+            'checked. The pickup plan above makes these one at a time. Proj = points per minute × expected minutes; '
+            'hover the pills for details. A green Total that isn\'t in the plan falls short of the '
+            f'{MIN_FPPG_EDGE:.0f}-pts-per-game edge a long-run pickup needs.</p>'
             + "<h3>Best available</h3>" + _table(headers, rows(best))
             + '<h3>Hot last 15 days</h3><p class="sub">Role changes show up here first. A big L15 with a small '
               'gain means we don\'t trust the run yet.</p>' + _table(headers, rows(hot)) + "</section>")
@@ -350,14 +376,15 @@ def _roster_section(r):
     rows = []
     for _, x in r["roster"].iterrows():
         back = f"{x.back_date:%b %-d}" if x.games_out > 0 and x.back_date else ("season" if not x.back_date else "–")
-        rows.append([escape(x.slot), escape(x["name"]) + (" ☘️" if x.celtic else "") + _status(x.status),
-                     escape(x.team), escape(x.eligible), _f(x.fppg), _f(x.cur_fppg), _f(x.l15_fppg), _trend(x.trend),
-                     f"{x.durability:.0%}", escape(back), _f(x.games_week, 1), _f(x.ros_games, 0)])
+        rows.append([escape(x.slot), escape(x["name"]) + (" ☘️" if x.celtic else "") + _status(x.status)
+                     + _signals(x.signals), escape(x.team), escape(x.eligible), _f(x.fppg), _mins(x), _f(x.cur_fppg),
+                     _f(x.l15_fppg), _trend(x.trend), f"{x.durability:.0%}", escape(back), _f(x.games_week, 1),
+                     _f(x.ros_games, 0)])
     return ('<section><h2>Your roster, rest of season</h2><p class="sub">Trend = last 15 days vs season average. '
             'Durability = share of his team\'s games he plays (this season, with a light pull from last season). '
             '"Games left" = expected games he\'ll play the rest of the way.</p>'
-            + _table([("Slot", False), ("Player", False), ("Team", False), ("Pos", False), ("Proj", True),
-                      ("Season", True), ("L15", True), ("Trend", True), ("Durability", True), ("Back", False),
+            + _table([("Slot", False), ("Player", "player"), ("Team", False), ("Pos", False), ("Proj", True),
+                      ("Min", True), ("Season", True), ("L15", True), ("Trend", True), ("Durability", True), ("Back", False),
                       ("Wk games", True), ("Games left", True)], rows) + "</section>")
 
 
@@ -467,6 +494,11 @@ loadHistory();
 """
 
 
+def _model_doc(meta):
+    repo = meta.get("repo")
+    return f"https://github.com/{repo}/blob/{meta.get('branch') or 'main'}/docs/model.md" if repo else "../docs/model.md"
+
+
 def _cfg(meta):
     return json.dumps({"repo": meta["repo"], "branch": meta["branch"], "workflow": meta["workflow"]})
 
@@ -509,9 +541,11 @@ Under <b>Repository access</b> pick only <code>{escape(meta["repo"] or "this rep
 {_trade_section(report)}
 {_roster_section(report)}
 {warn}
-<footer>Proj = rest-of-season fantasy points per game under your league's scoring: a blend of ESPN's projection,
-this season, the last 15 days and last season. Knobs are at the top of <code>daily/recommend.py</code>,
-<code>daily/injuries.py</code> and <code>daily/planner.py</code>.
+<footer>Proj = expected fantasy points per game played under your league's scoring: points per minute (this
+season, pulled toward ESPN's preseason projection while the sample is small) × expected minutes (recent games
+count most). Each day's opponent, back-to-back rest habits and injuries adjust it day by day. How it was fit and
+how accurate it is: <a href="{_model_doc(meta)}">model notes</a>. Knobs: <code>daily/form.py</code>,
+<code>daily/recommend.py</code>, <code>daily/injuries.py</code>, <code>daily/planner.py</code>.
 <a href="meta.html">Run info</a></footer>
 </main><script>const CFG = {_cfg(meta)};{COMMON_JS}{REFRESH_JS}</script></body></html>"""
 

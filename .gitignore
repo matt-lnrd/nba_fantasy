@@ -4,3 +4,5 @@ site/
 __pycache__/
 .ipynb_checkpoints/
 data_pull/data/lineups/
+data_pull/data/gamelogs/
+data_pull/data/ownership/
